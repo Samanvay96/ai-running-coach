@@ -16,7 +16,7 @@ log = logging.getLogger(__name__)
 
 from src.config import GARMIN_EMAIL, GARMIN_PASSWORD, ANTHROPIC_API_KEY, TRAINING_PLAN_PATH, DB_PATH
 from src.db import Database
-from src.garmin_client import GarminClient
+from src.garmin_client import WORKOUT_TYPES, GarminClient
 from src.training_plan import TrainingPlan
 from src.coach import Coach, format_pace, runner_local_now
 from src.telegram_bot import send_coaching_message, send_error_alert, send_backup_to_telegram
@@ -120,6 +120,33 @@ def extract_running_dynamics(activity: dict) -> dict:
     }
 
 
+def sync_workouts(garmin, db) -> int:
+    """Record tennis / strength / gym cardio sessions for the dashboard's plan
+    ticks. Silent (no coaching message) and best-effort: runs are the job here,
+    so a failure only logs."""
+    try:
+        activities = garmin.get_recent_workouts(limit=30)
+    except Exception as e:
+        log.warning("Workout sync failed: %s", e)
+        return 0
+    added = 0
+    for a in activities:
+        kind = WORKOUT_TYPES.get(a.get("activityType", {}).get("typeKey"))
+        start = a.get("startTimeLocal") or ""
+        try:
+            day = date.fromisoformat(start[:10])
+        except ValueError:
+            log.warning("Workout %s has no usable start time (%r)", a.get("activityId"), start)
+            continue
+        if kind and db.save_garmin_workout(
+            a["activityId"], day.isoformat(), kind, a.get("duration"), a.get("averageHR"),
+        ):
+            added += 1
+    if added:
+        log.info("Synced %d new workout(s)", added)
+    return added
+
+
 def poll():
     db = Database(DB_PATH)
     try:
@@ -133,7 +160,9 @@ def poll():
     plan = TrainingPlan(str(TRAINING_PLAN_PATH))
     coach = Coach(ANTHROPIC_API_KEY, plan, db)
 
-    activities = garmin.get_recent_activities(limit=5)
+    # The window counts activities of every type before runs are filtered out,
+    # so it has to outlast a few days of strength, walks and tennis between polls.
+    activities = garmin.get_recent_activities(limit=30)
     new_count = 0
 
     for activity in activities:
@@ -286,6 +315,8 @@ def poll():
         except Exception as e:
             log.warning("Post-run backup failed: %s", e)
             send_error_alert(f"Failed to analyze activity {activity_id}: {e}")
+
+    sync_workouts(garmin, db)
 
     if new_count == 0:
         log.info("No new activities found.")

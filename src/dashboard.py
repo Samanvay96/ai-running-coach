@@ -44,6 +44,7 @@ from src.config import DB_PATH, TRAINING_PLAN_PATH
 from src.db import Database
 from src.telegram_bot import send_error_alert
 from src.training_plan import PrescribedRun, TrainingPlan, TrainingWeek
+from src.workouts import fulfilled_workouts
 
 DASHBOARD_DIR = DB_PATH.parent / "dashboard"
 
@@ -475,6 +476,7 @@ def _render_this_week(plan: TrainingPlan, db: Database, week: TrainingWeek | Non
     if not week:
         return '<section class="card"><h2>This week</h2><p class="empty">Outside plan window.</p></section>'
     done = fulfilled_slots(plan, db, week)
+    done_events = fulfilled_workouts(db, week)
     cells = []
     for i, abbr in enumerate(WEEKDAY_ABBR):
         d = week.start_date + timedelta(days=i)
@@ -488,13 +490,20 @@ def _render_this_week(plan: TrainingPlan, db: Database, week: TrainingWeek | Non
             elif d < today:
                 status = "missed"
         event = _event_label(run.description) if is_rest else None
+        # Logged sessions tick the slot, even when done on another day.
+        done_on = done_events.get(d) if event else None
+        if done_on:
+            status = "done"
         cls = " ".join(c for c in ["day", is_today and "today", status, event and "event"] if c)
         if event:
             label, detail = event
-            body = f'<div class="day-type event">{_esc(label)}</div>'
-            if detail:
+            body = f'<div class="day-type event">{"✓ " if done_on else ""}{_esc(label)}</div>'
+            if done_on and done_on != d:
+                body += f'<div class="day-detail">done {done_on.strftime("%a")}</div>'
+            elif detail:
                 body += f'<div class="day-detail">{_esc(detail)}</div>'
-            title = f' title="{_esc(run.description)}"'
+            suffix = f" — done {done_on.strftime('%a %d %b')}" if done_on else ""
+            title = f' title="{_esc(run.description + suffix)}"'
         elif is_rest:
             body = '<div class="day-type rest">rest</div>'
             # "Rest — jet lag" keeps its reason on hover.

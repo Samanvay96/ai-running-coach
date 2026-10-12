@@ -16,6 +16,16 @@ RUNNING_TYPES = {
     "running", "track_running", "trail_running", "treadmill_running",
 }
 
+# Garmin activity typeKey -> workouts.kind, for the non-run sessions the plan
+# prescribes. Strength is one kind: Garmin's exercise sets come back UNKNOWN
+# for these sessions, so legs vs upper body can't be told apart.
+WORKOUT_TYPES = {
+    "tennis_v2": "tennis", "tennis": "tennis",
+    "strength_training": "strength",
+    "elliptical": "cardio", "indoor_cycling": "cardio", "cycling": "cardio",
+    "indoor_rowing": "cardio",
+}
+
 
 def _primary_device_entry(device_map) -> dict:
     """Pick one device's data out of a {deviceId: {...}} map.
@@ -151,6 +161,13 @@ class GarminClient:
         return [
             a for a in activities
             if a.get("activityType", {}).get("typeKey") in RUNNING_TYPES
+        ]
+
+    def get_recent_workouts(self, limit: int = 30) -> list[dict]:
+        """Recent non-run sessions the plan tracks (tennis, strength, gym cardio)."""
+        return [
+            a for a in self.api.get_activities(0, limit)
+            if a.get("activityType", {}).get("typeKey") in WORKOUT_TYPES
         ]
 
     def get_activity_detail(self, activity_id: int) -> dict | None:

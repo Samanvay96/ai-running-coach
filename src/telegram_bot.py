@@ -14,6 +14,7 @@ from .db import Database
 from .training_plan import TrainingPlan
 from .coach import Coach, compute_adherence, compute_weekly_target
 from .retry import with_retry
+from .workouts import KIND_LABELS, KINDS, parse_day, parse_kind
 
 log = logging.getLogger(__name__)
 
@@ -160,6 +161,8 @@ class CoachBot:
             "/week - This week's plan\n"
             "/status - Recent training summary\n"
             "/lastrun - Re-send the most recent run analysis\n"
+            "/log <tennis|legs|upper|cardio> [day] - Log a non-run session\n"
+            "/unlog - Remove the last logged session\n"
             "/backup - Grab a fresh DB and plan backup\n\n"
             "Or just send me a message to chat about your training!",
         )
@@ -284,6 +287,43 @@ class CoachBot:
             return
         await _reply(update, text)
 
+    async def cmd_log(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._is_authorized(update):
+            return
+        usage = (
+            f"Usage: /log <{'|'.join(KINDS)}> [today|yesterday|mon..sun|YYYY-MM-DD] [note]"
+        )
+        args = context.args or []
+        kind = parse_kind(args[0]) if args else None
+        if not kind:
+            await _reply(update, usage)
+            return
+        today = date.today()
+        day = today
+        note_words = args[1:]
+        if note_words:
+            parsed = parse_day(note_words[0], today)
+            if parsed:
+                day = parsed
+                note_words = note_words[1:]
+            elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", note_words[0]):
+                await _reply(update, f"{note_words[0]} is not a past or present date.\n{usage}")
+                return
+        note = " ".join(note_words) or None
+        self.db.save_workout(day.isoformat(), kind, note)
+        await _reply(update, f"Logged {KIND_LABELS[kind]} on {day.strftime('%a %d %b')}.")
+
+    async def cmd_unlog(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._is_authorized(update):
+            return
+        last = self.db.get_last_workout()
+        if not last:
+            await _reply(update, "Nothing logged.")
+            return
+        self.db.delete_workout(last["id"])
+        d = date.fromisoformat(last["workout_date"])
+        await _reply(update, f"Removed {KIND_LABELS.get(last['kind'], last['kind'])} on {d.strftime('%a %d %b')}.")
+
     async def cmd_backup(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not self._is_authorized(update):
             return
@@ -320,6 +360,8 @@ class CoachBot:
         app.add_handler(CommandHandler("week", self.cmd_week))
         app.add_handler(CommandHandler("status", self.cmd_status))
         app.add_handler(CommandHandler("lastrun", self.cmd_lastrun))
+        app.add_handler(CommandHandler("log", self.cmd_log))
+        app.add_handler(CommandHandler("unlog", self.cmd_unlog))
         app.add_handler(CommandHandler("backup", self.cmd_backup))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_message))
 

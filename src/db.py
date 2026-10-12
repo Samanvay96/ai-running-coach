@@ -85,6 +85,16 @@ CREATE TABLE IF NOT EXISTS prerun_sent (
     brief_text TEXT
 );
 
+-- Non-running sessions (tennis, strength, gym cardio) that Garmin doesn't
+-- sync as runs, logged by hand so the dashboard can tick them against the plan.
+CREATE TABLE IF NOT EXISTS workouts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workout_date TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    note TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Heart rate zones as configured on Garmin. These are the numbers Garmin's own
 -- per-activity zone buckets are built from, so storing them keeps the band we
 -- quote consistent with the time-in-zone percentages we already ingest.
@@ -106,6 +116,12 @@ CREATE TABLE IF NOT EXISTS hr_zones (
 """
 
 MIGRATIONS = [
+    # workouts rows come from /log ('manual') or the Garmin poller ('garmin').
+    "ALTER TABLE workouts ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
+    "ALTER TABLE workouts ADD COLUMN activity_id INTEGER",
+    "ALTER TABLE workouts ADD COLUMN duration_seconds REAL",
+    "ALTER TABLE workouts ADD COLUMN avg_hr INTEGER",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_workouts_activity ON workouts(activity_id)",
     "ALTER TABLE activities ADD COLUMN avg_cadence REAL",
     "ALTER TABLE activities ADD COLUMN elevation_gain REAL",
     "ALTER TABLE activities ADD COLUMN elevation_loss REAL",
@@ -221,6 +237,68 @@ class Database:
             (rpe, feel, activity_id)
         )
         self.conn.commit()
+
+    def save_workout(self, workout_date: str, kind: str, note: str | None = None) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO workouts (workout_date, kind, note) VALUES (?, ?, ?)",
+            (workout_date, kind, note),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def save_garmin_workout(self, activity_id: int, workout_date: str, kind: str,
+                            duration_seconds: float | None, avg_hr: int | None,
+                            note: str | None = None) -> bool:
+        """Store a synced session once. Returns True if it was new.
+
+        A manual log of the same kind on the same day is adopted rather than
+        doubled — logging "tennis" by hand before the watch synced must not
+        leave two tennis sessions to fill two slots.
+        """
+        if self.conn.execute(
+            "SELECT 1 FROM workouts WHERE activity_id = ?", (activity_id,)
+        ).fetchone():
+            return False
+        manual = self.conn.execute(
+            "SELECT id FROM workouts WHERE source = 'manual' AND workout_date = ? "
+            "AND kind = ? ORDER BY id LIMIT 1", (workout_date, kind),
+        ).fetchone()
+        if manual:
+            self.conn.execute(
+                "UPDATE workouts SET source = 'garmin', activity_id = ?, "
+                "duration_seconds = ?, avg_hr = ?, note = COALESCE(note, ?) WHERE id = ?",
+                (activity_id, duration_seconds, avg_hr, note, manual["id"]),
+            )
+        else:
+            self.conn.execute(
+                "INSERT INTO workouts (workout_date, kind, note, source, activity_id, "
+                "duration_seconds, avg_hr) VALUES (?, ?, ?, 'garmin', ?, ?, ?)",
+                (workout_date, kind, note, activity_id, duration_seconds, avg_hr),
+            )
+        self.conn.commit()
+        return True
+
+    def get_workouts_for_range(self, start_date: str, end_date: str) -> list[dict]:
+        """Workouts with workout_date in [start_date, end_date], inclusive."""
+        rows = self.conn.execute(
+            "SELECT * FROM workouts WHERE workout_date BETWEEN ? AND ? "
+            "ORDER BY workout_date, id",
+            (start_date, end_date),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_workout(self, workout_id: int) -> bool:
+        cur = self.conn.execute("DELETE FROM workouts WHERE id = ?", (workout_id,))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def get_last_workout(self) -> dict | None:
+        """Last hand-logged session. Synced ones are excluded: deleting one
+        would just be re-imported by the next poll."""
+        row = self.conn.execute(
+            "SELECT * FROM workouts WHERE source = 'manual' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return dict(row) if row else None
 
     def get_recent_activities(self, limit: int = 10) -> list[dict]:
         rows = self.conn.execute(

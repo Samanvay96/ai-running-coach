@@ -504,14 +504,19 @@ def test_real_plan_is_three_runs_a_week(real):
         assert len(runs) <= 3, f"week {w.week_number}: {len(runs)} runs"
 
 
-def test_real_plan_keeps_tennis_and_legs_off_the_day_before_key_runs(real):
-    """Tennis never precedes the long run or a race/test; leg strength never
-    precedes any quality run, long run or race."""
+def test_real_plan_has_no_tennis(real):
+    """Tennis was dropped from the plan in v5 (2026-11-27) at the runner's request."""
+    for w in real.weeks:
+        for i in range(7):
+            assert "tennis" not in w.day(i).description.lower(), w.start_date + timedelta(days=i)
+        assert "tennis" not in (w.notes or "").lower(), w.week_number
+
+
+def test_real_plan_keeps_legs_off_the_day_before_key_runs(real):
+    """Leg strength never precedes any quality run, long run or race."""
     days = [(w.start_date + timedelta(days=i), w.day(i)) for w in real.weeks for i in range(7)]
     for (_, before), (d, run) in zip(days, days[1:]):
         text = before.description.lower()
-        if run.workout_type in ("long", "race"):
-            assert not text.startswith("tennis 1 h"), d
         if run.workout_type in ("long", "race", "intervals", "tempo", "mp_tempo"):
             assert "leg strength" not in text, d
 

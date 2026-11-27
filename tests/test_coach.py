@@ -24,7 +24,10 @@ from src.coach import (
     compute_acr,
     compute_adherence,
     compute_cadence_context,
+    compute_easy_run_trend,
     compute_hr_drift,
+    detect_strides,
+    format_strides,
     compute_mileage_delta,
     compute_weekly_target,
     format_cadence_context,
@@ -33,8 +36,12 @@ from src.coach import (
     format_recovery,
     format_splits,
     format_weather,
+    format_workout_structure,
     heat_note,
+    parse_hr_band,
+    quality_session_guidance,
     resolve_runner_today,
+    segment_workout,
 )
 from src.config import DB_PATH, TRAINING_PLAN_PATH
 from src.db import Database
@@ -1041,3 +1048,289 @@ def test_analyze_run_keeps_medium_effort_and_headroom(shift_env):
     assert kw["output_config"] == {"effort": "medium"}
     assert kw["thinking"] == {"type": "adaptive"}
     assert kw["max_tokens"] == 8192
+
+
+# ---------------- Structured workouts ----------------
+#
+# Last tempo (Nov 26, "2-(2x8min)-2") was read as an unstructured run with no
+# warm-up: the laps carry the watch's workout steps, but they were numbered as
+# kilometres. Laps below are the real shape of that session.
+
+
+def _lap(i, dist, dur, hr, mx, step, itype="ACTIVE"):
+    return {"lapIndex": i, "distance": dist, "duration": dur, "averageHR": hr, "maxHR": mx,
+            "averageSpeed": dist / dur, "intensityType": itype, "wktStepIndex": step}
+
+
+_TEMPO_LAPS = [
+    _lap(1, 1000, 359.6, 131, 150, 0), _lap(2, 1000, 364.8, 146, 154, 0),
+    _lap(3, 1000, 301.1, 162, 169, 1), _lap(4, 523.3, 178.9, 162, 167, 1),
+    _lap(5, 533.8, 180.0, 149, 158, 2, "RECOVERY"),
+    _lap(6, 1000, 326.9, 164, 169, 1), _lap(7, 498.3, 153.1, 162, 165, 1),
+    _lap(8, 439.4, 180.0, 155, 165, 2, "RECOVERY"),
+    _lap(9, 1000, 394.3, 144, 154, 4), _lap(10, 1000, 405.9, 140, 145, 4),
+    {"lapIndex": 11, "distance": 6.8, "duration": 2.3, "averageHR": 139, "maxHR": 139,
+     "averageSpeed": 3.0, "intensityType": "ACTIVE", "wktStepIndex": None},
+]
+
+
+def test_segment_workout_regroups_laps_into_the_workout_steps():
+    seg = segment_workout(json.dumps({"lapDTOs": _TEMPO_LAPS}))
+    assert [p["role"] for p in seg["phases"]] == [
+        "warmup", "work", "recovery", "work", "recovery", "cooldown"]
+    assert len(seg["reps"]) == 2
+    rep1 = seg["reps"][0]
+    assert round(rep1["duration_s"]) == 480          # two laps, one 8-minute rep
+    assert round(rep1["distance_m"]) == 1523
+    assert rep1["avg_hr"] == 162 and rep1["max_hr"] == 169
+    assert isinstance(rep1["max_hr"], int)
+    assert round(seg["phases"][0]["distance_m"]) == 2000   # warm-up
+
+
+def test_segment_workout_is_none_for_an_ordinary_run():
+    plain = [{"distance": 1000, "duration": 360, "averageHR": 140, "averageSpeed": 2.8}] * 6
+    assert segment_workout(json.dumps({"lapDTOs": plain})) is None
+    assert segment_workout("[]") is None
+    assert segment_workout(None) is None
+    assert segment_workout("not json") is None
+
+
+def test_segment_workout_handles_a_continuous_tempo_with_no_recovery():
+    laps = [_lap(1, 2000, 720, 135, 150, 0), _lap(2, 4000, 1200, 162, 168, 1),
+            _lap(3, 2000, 800, 140, 150, 2)]
+    seg = segment_workout(json.dumps(laps))
+    assert [p["role"] for p in seg["phases"]] == ["warmup", "work", "cooldown"]
+
+
+def test_segment_workout_trusts_garmin_warmup_and_cooldown_labels():
+    laps = [_lap(1, 2000, 720, 135, 150, 0, "WARMUP"), _lap(2, 3000, 900, 162, 168, 1),
+            _lap(3, 2000, 800, 140, 150, 2, "COOLDOWN")]
+    seg = segment_workout(json.dumps(laps))
+    assert [p["role"] for p in seg["phases"]] == ["warmup", "work", "cooldown"]
+
+
+def test_segment_workout_gives_up_when_work_cannot_be_told_from_warmup():
+    laps = [_lap(1, 2000, 720, 135, 150, 0), _lap(2, 4000, 1200, 162, 168, 1)]
+    assert segment_workout(json.dumps(laps)) is None
+
+
+def test_segment_workout_with_no_warmup_does_not_invent_one():
+    laps = [_lap(1, 400, 100, 170, 175, 0), _lap(2, 200, 90, 150, 160, 1, "RECOVERY"),
+            _lap(3, 400, 100, 172, 176, 0), _lap(4, 200, 90, 152, 160, 1, "RECOVERY"),
+            _lap(5, 400, 100, 173, 178, 0)]
+    seg = segment_workout(json.dumps(laps))
+    assert [p["role"] for p in seg["phases"]].count("work") == 3
+    assert seg["phases"][0]["role"] == "work" and seg["phases"][-1]["role"] == "work"
+
+
+def test_parse_hr_band():
+    assert parse_hr_band("HR 158–168") == (158, 168)
+    assert parse_hr_band("HR 158-168") == (158, 168)
+    assert parse_hr_band(None, "x", "Zone 3, HR 150–160") == (150, 160)
+    assert parse_hr_band("10 km effort", None) is None
+    assert parse_hr_band("HR 168–158") is None
+
+
+def test_format_workout_structure_judges_each_rep_against_the_band():
+    seg = segment_workout(json.dumps({"lapDTOs": _TEMPO_LAPS}))
+    text = format_workout_structure(seg, (158, 168))
+    assert "NOT per-km splits" in text
+    assert "Warm-up: 2.00 km" in text and "Cool-down: 2.00 km" in text
+    assert "Rep 1: 1.52 km in 8:00" in text and "Rep 2:" in text
+    assert "Recovery 1" in text and "Recovery 2" in text
+    assert "Work total: 2 rep(s), 16:00" in text
+    assert "rep 1 avg 162 inside the band" in text
+    assert "touched 1 over the 168 ceiling" in text
+    assert "169.0" not in text
+    assert "Rep consistency" in text
+
+
+def test_format_workout_structure_flags_a_rep_above_the_band():
+    laps = [_lap(1, 2000, 720, 135, 150, 0), _lap(2, 1500, 480, 172, 178, 1),
+            _lap(3, 500, 180, 150, 160, 2, "RECOVERY"), _lap(4, 1500, 480, 150, 156, 1),
+            _lap(5, 2000, 800, 140, 150, 3)]
+    text = format_workout_structure(segment_workout(json.dumps(laps)), (158, 168))
+    assert "rep 1 avg 172 above the band" in text
+    assert "rep 2 avg 150 below the band" in text
+
+
+def test_format_workout_structure_without_a_band_makes_no_band_claim():
+    seg = segment_workout(json.dumps({"lapDTOs": _TEMPO_LAPS}))
+    assert "Against prescribed" not in format_workout_structure(seg, None)
+
+
+def test_quality_guidance_is_empty_for_an_ordinary_run():
+    assert quality_session_guidance("easy", False, None) == ""
+    assert quality_session_guidance(None, False, None) == ""
+
+
+def test_quality_guidance_for_a_structured_tempo():
+    g = quality_session_guidance("tempo", True, (158, 168))
+    assert "AVERAGE HR against HR 158–168" in g
+    assert "never say there was no warm-up" in g.lower() or "no warm-up or cool-down" in g
+    assert "comfortably hard" in g
+
+
+def _tempo_prompt(tmp_path, splits):
+    from test_training_plan import _base_plan, _dump
+
+    raw = _base_plan()
+    raw["weeks"][0]["tue"] = {"type": "tempo", "km": 8, "pace": "HR 158–168",
+                              "note": "2 × 8 min, 3 min jog"}
+    plan = TrainingPlan(str(_dump(tmp_path / "p.yaml", raw)))
+    db = Database(tmp_path / "q.db")
+    c = Coach(api_key="test-key", plan=plan, db=db)
+    c.client = MagicMock()
+    _wire_stream(c.client, _response([_block("text", "ok")]))
+    c.analyze_run({
+        "start_time": "2026-03-03 08:00:00", "distance_km": 8.0, "duration_seconds": 2850,
+        "avg_pace_min_km": "5:55", "avg_hr": 149, "max_hr": 169,
+        "splits_json": splits, "hr_zones_json": _ZONES,
+    })
+    db.close()
+    return c.client.messages.stream.call_args.kwargs["messages"][-1]["content"]
+
+
+def test_structured_tempo_prompt_replaces_km_splits_with_steps(tmp_path):
+    prompt = _tempo_prompt(tmp_path, json.dumps({"lapDTOs": _TEMPO_LAPS}))
+    assert "WORKOUT STEPS:" in prompt
+    assert "Km 1:" not in prompt and "SPLITS:" not in prompt
+    assert "rep 1 avg 162 inside the band" in prompt
+    assert "HOW TO JUDGE THIS SESSION:" in prompt
+    assert "Not computed — this was a structured workout" in prompt
+    assert "decoupling" not in prompt.split("RUN QUALITY:")[1].split("RUNNING FORM")[0]
+    assert "not a measure of the reps" in prompt
+
+
+def test_ordinary_run_prompt_is_unchanged_by_workout_support(tmp_path):
+    prompt = _analyze_prompt(tmp_path, {"type": "easy", "km": 8})
+    assert "SPLITS:\n  Km 1:" in prompt
+    assert "WORKOUT STEPS" not in prompt
+    assert "HOW TO JUDGE THIS SESSION:" not in prompt
+    assert "decoupling" in prompt
+
+
+def test_unstructured_tempo_still_gets_tempo_guidance_without_steps(tmp_path):
+    prompt = _analyze_prompt(tmp_path, {"type": "tempo", "km": 8, "pace": "HR 158–168",
+                                        "note": "2 × 10 min"})
+    assert "WORKOUT STEPS" not in prompt and "SPLITS:" in prompt
+    assert "Tempo is run by HR" in prompt
+    assert "no warm-up or cool-down when those steps" not in prompt
+
+
+# ---------------- Strides add-ons ----------------
+#
+# Nov 24: a 7 km easy run, then "+ 4–6 × 20 s strides after" recorded as a second
+# 1.1 km activity. It was analysed as a stopped 7 km ("the file is unreliable,
+# tell me why") and counted as a third easy run in the trend.
+
+
+def _slap(dist, dur, itype, hr=140, mx=150):
+    return {"distance": dist, "duration": dur, "averageHR": hr, "maxHR": mx,
+            "averageSpeed": dist / dur, "intensityType": itype, "wktStepIndex": None}
+
+
+_STRIDE_LAPS = [
+    _slap(146, 61, "WARMUP"),
+    _slap(77, 21, "ACTIVE", 150, 160), _slap(96, 40, "REST"),
+    _slap(95, 20, "ACTIVE", 155, 165), _slap(97, 41, "REST"),
+    _slap(84, 23, "ACTIVE", 158, 166), _slap(98, 41, "REST"),
+    _slap(76, 21, "ACTIVE", 156, 166), _slap(97, 40, "REST"),
+    _slap(72, 21, "ACTIVE", 157, 166), _slap(173, 77, "REST"),
+]
+_STRIDE_SPLITS = json.dumps({"lapDTOs": _STRIDE_LAPS})
+
+
+def test_detect_strides_finds_the_efforts_and_walkbacks():
+    det = detect_strides(_STRIDE_SPLITS)
+    assert len(det["strides"]) == 5
+    assert [round(s["duration_s"]) for s in det["strides"]] == [21, 20, 23, 21, 21]
+    assert len(det["rests"]) == 5
+
+
+def test_detect_strides_ignores_ordinary_runs_and_real_intervals():
+    km_laps = [_slap(1000, 380, "INTERVAL")] * 7
+    assert detect_strides(json.dumps({"lapDTOs": km_laps})) is None
+    reps = [_slap(400, 100, "ACTIVE"), _slap(200, 90, "REST")] * 4   # 100 s reps
+    assert detect_strides(json.dumps({"lapDTOs": reps})) is None
+    assert detect_strides("[]") is None and detect_strides(None) is None
+
+
+def test_detect_strides_needs_enough_efforts_and_rests():
+    assert detect_strides(json.dumps([_slap(77, 21, "ACTIVE"), _slap(96, 40, "REST"),
+                                      _slap(95, 20, "ACTIVE")])) is None
+    no_rests = [_slap(77, 21, "ACTIVE")] * 4
+    assert detect_strides(json.dumps(no_rests)) is None
+
+
+def test_detect_strides_leaves_structured_workouts_alone():
+    assert detect_strides(json.dumps({"lapDTOs": _TEMPO_LAPS})) is None
+
+
+def test_format_strides_lists_each_effort_and_the_main_run():
+    text = format_strides(detect_strides(_STRIDE_SPLITS),
+                          {"distance_km": 7.0, "avg_pace_min_km": "6:27", "avg_hr": 139})
+    assert "5 stride(s)" in text and "Stride 1: 21 s, 77 m" in text and "Stride 5" in text
+    assert "7.00 km at 6:27/km" in text
+    assert "Walk-backs between: 40–77 s" in text
+
+
+def test_easy_run_trend_skips_the_strides_addon(tmp_path):
+    from test_training_plan import _base_plan, _dump
+
+    plan = TrainingPlan(str(_dump(tmp_path / "p.yaml", _base_plan())))
+
+    def run(day, km, splits="[]"):
+        hour = 7 if km > 5 else 8   # the add-on follows the main run
+        return {"start_time": f"2026-03-{day:02d} {hour:02d}:00:00", "distance_km": km,
+                "avg_pace_min_km": "6:30", "avg_hr": 145, "splits_json": splits}
+
+    # Only Tuesday (Mar 3) is an easy day in the fixture week, so two easy runs
+    # are two activities that day: the 7 km run and the strides add-on. Without
+    # the add-on there is one easy run — and with it counted there would be two.
+    runs = [run(3, 7.0), run(3, 1.1, _STRIDE_SPLITS)]
+    assert compute_easy_run_trend(plan, list(reversed(runs))) is None
+    # Control: the same shape without the strides laps IS two easy runs.
+    runs = [run(3, 7.0), run(3, 1.1)]
+    trend = compute_easy_run_trend(plan, list(reversed(runs)))
+    assert [r["distance_km"] for r in trend["runs"]] == [7.0, 1.1]
+
+
+def _strides_prompt(tmp_path):
+    from test_training_plan import _base_plan, _dump
+
+    raw = _base_plan()
+    raw["weeks"][0]["tue"] = {"type": "easy", "km": 7, "note": "+ 4–6 × 20 s strides after"}
+    plan = TrainingPlan(str(_dump(tmp_path / "p.yaml", raw)))
+    db = Database(tmp_path / "q.db")
+    db.conn.execute(
+        "INSERT INTO activities (activity_id, start_time, activity_type, distance_km, "
+        "duration_seconds, avg_pace_min_km, avg_hr) VALUES (1, '2026-03-03 07:12:00', "
+        "'running', 7.0, 2700, '6:27', 139)")
+    db.conn.commit()
+    c = Coach(api_key="test-key", plan=plan, db=db)
+    c.client = MagicMock()
+    _wire_stream(c.client, _response([_block("text", "ok")]))
+    c.analyze_run({
+        "start_time": "2026-03-03 07:58:00", "distance_km": 1.1, "duration_seconds": 406,
+        "avg_pace_min_km": "6:46", "avg_hr": 152, "max_hr": 166,
+        "splits_json": _STRIDE_SPLITS, "hr_zones_json": _ZONES,
+    })
+    db.close()
+    return c.client.messages.stream.call_args.kwargs["messages"][-1]["content"]
+
+
+def test_strides_prompt_judges_strides_not_a_short_run(tmp_path):
+    prompt = _strides_prompt(tmp_path)
+    assert "STRIDES:" in prompt and "5 stride(s)" in prompt
+    assert "SPLITS:" not in prompt and "WORKOUT STEPS" not in prompt
+    assert "strides add-on" in prompt
+    assert "Main run earlier today" in prompt and "7.00 km at 6:27/km" in prompt
+    assert "Never call it a stopped, short, mis-recorded" in prompt
+    assert "Not applicable — strides add-on" in prompt
+    assert "+ 4–6 × 20 s strides after" in prompt     # the day's prescription still shown
+
+
+def test_main_easy_run_prompt_has_no_strides_handling(tmp_path):
+    prompt = _analyze_prompt(tmp_path, {"type": "easy", "km": 8})
+    assert "STRIDES:" not in prompt and "Never call it a stopped" not in prompt

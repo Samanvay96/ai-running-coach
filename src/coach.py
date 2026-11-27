@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from datetime import date, datetime, timedelta, timezone
 
 import anthropic
@@ -325,6 +326,307 @@ def compute_hr_drift(splits_data) -> dict | None:
     }
 
 
+# ---------------------------------------------------------------------------
+# Structured workouts
+#
+# A run started from a Garmin workout (e.g. "2-(2x8min)-2") tags every lap with
+# the workout step it belongs to (`wktStepIndex`) and an `intensityType`. The
+# laps are NOT kilometres: a rep is split at each km mark, so an 8-minute rep is
+# a 1000 m lap plus a 523 m one, and the 3-minute recovery is a lap of its own.
+# Fed through as "Km 1…Km 10" the model sees noise — a "surge pattern", "no
+# warm-up" — in a session that was run exactly as written. Group the laps back
+# into their steps instead.
+# ---------------------------------------------------------------------------
+
+_HR_BAND_RE = re.compile(r"HR\s*(\d{2,3})\s*[–—-]\s*(\d{2,3})")
+
+
+def parse_hr_band(*texts: str | None) -> tuple[int, int] | None:
+    """First "HR 158–168" style band found in the given texts, else None."""
+    for text in texts:
+        m = _HR_BAND_RE.search(text or "")
+        if m and int(m.group(1)) < int(m.group(2)):
+            return int(m.group(1)), int(m.group(2))
+    return None
+
+
+def _group_phase(laps: list[dict]) -> dict:
+    dist = sum(l.get("distance") or 0 for l in laps)
+    dur = sum(l.get("duration") or 0 for l in laps)
+    hr_laps = [l for l in laps if l.get("averageHR") and l.get("duration")]
+    hr_secs = sum(l["duration"] for l in hr_laps)
+    return {
+        "distance_m": dist,
+        "duration_s": dur,
+        "speed": dist / dur if dur else 0,
+        "avg_hr": round(sum(l["averageHR"] * l["duration"] for l in hr_laps) / hr_secs) if hr_secs else None,
+        "max_hr": round(max((l["maxHR"] for l in laps if l.get("maxHR")), default=0)) or None,
+    }
+
+
+def segment_workout(splits_data) -> dict | None:
+    """Regroup a structured workout's laps into warm-up / reps / recoveries / cool-down.
+
+    Returns {"phases": [...], "reps": [...]} with each phase carrying `role`
+    ("warmup" | "work" | "recovery" | "cooldown"), distance, duration, speed and
+    HR — or None for an ordinary run, or a workout whose work reps can't be
+    told apart from its warm-up and cool-down.
+    """
+    laps = [
+        l for l in _splits_list(splits_data)
+        if isinstance(l, dict) and l.get("wktStepIndex") is not None
+    ]
+    if not laps:
+        return None
+
+    groups: list[dict] = []
+    for lap in laps:
+        itype = (lap.get("intensityType") or "").upper()
+        role = {"RECOVERY": "recovery", "REST": "recovery",
+                "WARMUP": "warmup", "COOLDOWN": "cooldown"}.get(itype)
+        step = lap["wktStepIndex"]
+        if groups and groups[-1]["step"] == step and groups[-1]["role"] == role:
+            groups[-1]["laps"].append(lap)
+        else:
+            groups.append({"step": step, "role": role, "laps": [lap]})
+
+    # Garmin often leaves warm-up and cool-down as plain ACTIVE, so resolve the
+    # unlabelled groups from the shape of the workout: the step that comes round
+    # again is the work rep; what precedes the first rep is warm-up, what follows
+    # the last is cool-down. With no repeats (a continuous tempo) fall back to
+    # first / middle / last.
+    active = [g for g in groups if g["role"] is None]
+    steps = [g["step"] for g in active]
+    repeated = {st for st in steps if steps.count(st) > 1}
+    if repeated:
+        work_idx = [i for i, g in enumerate(groups) if g["role"] is None and g["step"] in repeated]
+        first, last = work_idx[0], work_idx[-1]
+        for i, g in enumerate(groups):
+            if g["role"] is None:
+                g["role"] = "work" if g["step"] in repeated else ("warmup" if i < first else "cooldown" if i > last else "work")
+    elif any(g["role"] in ("warmup", "cooldown") for g in groups):
+        for g in active:
+            g["role"] = "work"
+    elif len(active) >= 3:
+        for g in active[1:-1]:
+            g["role"] = "work"
+        active[0]["role"], active[-1]["role"] = "warmup", "cooldown"
+    else:
+        return None
+
+    phases = []
+    for g in groups:
+        phase = _group_phase(g["laps"])
+        phase["role"] = g["role"]
+        phases.append(phase)
+    reps = [p for p in phases if p["role"] == "work"]
+    return {"phases": phases, "reps": reps} if reps else None
+
+
+def _mmss(seconds: float) -> str:
+    seconds = round(seconds)
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def format_workout_structure(seg: dict, hr_band: tuple[int, int] | None = None) -> str:
+    """Per-step breakdown of a structured workout for the prompt.
+
+    Reports each rep's own pace and HR, whether its AVERAGE HR sat inside the
+    prescribed band (when there is one), and how the last rep compares with the
+    first. Whole-run averages mean nothing here: they blend warm-up, recoveries
+    and cool-down into the work.
+    """
+    labels = {"warmup": "Warm-up", "cooldown": "Cool-down"}
+    counts = {"work": 0, "recovery": 0}
+    lines = [
+        "From the watch's own workout-step markers — these are the workout's steps "
+        "(a rep can span two lap-splits), NOT per-km splits:"
+    ]
+    for p in seg["phases"]:
+        role = p["role"]
+        if role in counts:
+            counts[role] += 1
+            label = f"Rep {counts[role]}" if role == "work" else f"Recovery {counts[role]}"
+        else:
+            label = labels[role]
+        hr = f"HR {p['avg_hr']} avg / {p['max_hr']} max" if p["avg_hr"] else "HR n/a"
+        lines.append(
+            f"  {label}: {p['distance_m'] / 1000:.2f} km in {_mmss(p['duration_s'])} "
+            f"| {format_pace(p['speed'])}/km | {hr}"
+        )
+
+    reps = seg["reps"]
+    work_secs = sum(r["duration_s"] for r in reps)
+    lines.append(f"  Work total: {len(reps)} rep(s), {_mmss(work_secs)} of work")
+
+    if hr_band:
+        lo, hi = hr_band
+        verdicts = []
+        for i, r in enumerate(reps, 1):
+            if not r["avg_hr"]:
+                continue
+            where = ("below the band" if r["avg_hr"] < lo
+                     else "above the band" if r["avg_hr"] > hi else "inside the band")
+            over = (f"; max {r['max_hr']} touched {r['max_hr'] - hi} over the {hi} ceiling"
+                    if r["max_hr"] and r["max_hr"] > hi else "")
+            verdicts.append(f"rep {i} avg {r['avg_hr']} {where}{over}")
+        if verdicts:
+            lines.append(f"  Against prescribed HR {lo}–{hi}: " + " | ".join(verdicts))
+
+    first, last = reps[0], reps[-1]
+    if len(reps) >= 2 and first["avg_hr"] and last["avg_hr"] and first["speed"] and last["speed"]:
+        pace_delta = 1000 / last["speed"] - 1000 / first["speed"]
+        eff = ((last["avg_hr"] / last["speed"]) / (first["avg_hr"] / first["speed"]) - 1) * 100
+        lines.append(
+            f"  Rep consistency: last rep {format_pace(last['speed'])}/km vs first "
+            f"{format_pace(first['speed'])}/km ({pace_delta:+.0f} s/km), HR "
+            f"{last['avg_hr'] - first['avg_hr']:+d} bpm, HR-per-speed {eff:+.1f}% "
+            f"(positive = the last rep cost more)"
+        )
+    return "\n".join(lines)
+
+
+def quality_session_guidance(
+    workout_type: str | None, structured: bool, hr_band: tuple[int, int] | None,
+    strides: bool = False,
+) -> str:
+    """Judging rules for a quality session or strides add-on; empty for an ordinary run."""
+    rules: list[str] = []
+    if strides:
+        rules.append(
+            "- This activity is the strides add-on, NOT the day's run. Never call it a "
+            "stopped, short, mis-recorded or unreliable run, and never ask the runner to "
+            "explain its distance. Don't compare its distance, average pace, HR zones or "
+            "drift to the day's prescription — the main run has its own review."
+        )
+        rules.append(
+            "- Judge only: how many strides against the prescribed count, whether each was "
+            "about 20 s, whether they were smooth rather than sprinted (compare their pace "
+            "with the plan's own description of strides), and whether the walk-backs were "
+            "long enough for HR to come down. Keep it brief; in the Trend section say in "
+            "one line that it doesn't apply."
+        )
+    if structured:
+        rules.append(
+            "- The watch ran a structured workout and the WORKOUT STEPS section is its "
+            "own record of it. Never describe the session as unstructured, never say "
+            "there was no warm-up or cool-down when those steps are listed, and never "
+            "call the lap-splits a \"surge pattern\". State whether the rep count and "
+            "rep duration match the prescription."
+        )
+        rules.append(
+            "- Whole-run averages, whole-run zone percentages and decoupling include the "
+            "warm-up, recoveries and cool-down, so don't use them to judge the work. "
+            "Judge each rep from its own line."
+        )
+        rules.append(
+            "- Recoveries: check only that HR came down and the runner jogged rather than "
+            "stood. Don't judge recovery pace."
+        )
+    if workout_type == "tempo":
+        band = f"HR {hr_band[0]}–{hr_band[1]}" if hr_band else "the prescribed HR band"
+        rules.append(
+            f"- Tempo is run by HR, so pace is just the outcome. Judge each rep on its "
+            f"AVERAGE HR against {band}. A rep pace faster than the runner's recent "
+            f"runs is not a fault when its HR is in band — don't call it too fast, "
+            f"uncontrolled or loose. A max HR a few bpm over the ceiling at the start of "
+            f"a rep is HR lag/sensor noise, not a breach, unless the rep's average is "
+            f"also above the band. Flag only: a rep average above the band, a rep average "
+            f"well below it (undercooked), or a last rep that cost clearly more HR for "
+            f"the same or less speed (fading)."
+        )
+        rules.append(
+            "- Plan feel for tempo is \"comfortably hard\". Low RPE with reps in band "
+            "means the band was sustainable — say that. It is not a control failure and "
+            "not a reason to raise the band. RPE ≥7 on a tempo is the one that matters."
+        )
+    elif workout_type == "intervals":
+        rules.append(
+            "- Intervals are run by effort, not HR (HR lags on short reps). Judge the "
+            "reps on consistency — the last should match the first — and on RPE."
+        )
+    if not rules:
+        return ""
+    return "HOW TO JUDGE THIS SESSION:\n" + "\n".join(rules)
+
+
+# ---------------------------------------------------------------------------
+# Strides add-ons
+#
+# Easy days end with "4–6 × 20 s strides", which the runner records as a second,
+# short watch activity (~1 km: a walk, then a few 20 s efforts with a walk back
+# between). Judged as a run in its own right it looks like a stopped 7 km — and
+# as a second "easy run" it pollutes the easy-run trend. Garmin marks the
+# efforts ACTIVE and the walks REST, which is what gives it away.
+# ---------------------------------------------------------------------------
+
+_STRIDE_MIN_S = 8
+_STRIDE_MAX_S = 45
+_STRIDES_MAX_TOTAL_M = 3000
+_STRIDES_MIN_COUNT = 3
+
+
+def detect_strides(splits_data) -> dict | None:
+    """The strides in a short add-on activity, or None if it isn't one.
+
+    Needs ≥3 short ACTIVE laps with rest laps between, and a small total
+    distance, so a normal run (1 km laps) or a real interval session (reps of
+    minutes) can't match. Structured workouts are handled by segment_workout.
+    """
+    laps = [l for l in _splits_list(splits_data) if isinstance(l, dict)]
+    if not laps or any(l.get("wktStepIndex") is not None for l in laps):
+        return None
+    if sum(l.get("distance") or 0 for l in laps) > _STRIDES_MAX_TOTAL_M:
+        return None
+    efforts = [
+        l for l in laps
+        if (l.get("intensityType") or "").upper() == "ACTIVE"
+        and _STRIDE_MIN_S <= (l.get("duration") or 0) <= _STRIDE_MAX_S
+        and (l.get("distance") or 0) > 0
+    ]
+    rests = [l for l in laps if (l.get("intensityType") or "").upper() in ("REST", "RECOVERY")]
+    if len(efforts) < _STRIDES_MIN_COUNT or len(rests) < len(efforts) - 1:
+        return None
+    return {
+        "strides": [
+            {
+                "duration_s": l["duration"],
+                "distance_m": l["distance"],
+                "speed": l["distance"] / l["duration"],
+                "avg_hr": l.get("averageHR"),
+                "max_hr": l.get("maxHR"),
+            }
+            for l in efforts
+        ],
+        "rests": [{"duration_s": l.get("duration") or 0, "avg_hr": l.get("averageHR")} for l in rests],
+    }
+
+
+def format_strides(det: dict, main_run: dict | None = None) -> str:
+    """Per-stride lines (and the main run it followed) for the prompt."""
+    lines = []
+    if main_run:
+        lines.append(
+            f"Main run earlier today (judged in its own review): "
+            f"{main_run.get('distance_km', 0):.2f} km at {main_run.get('avg_pace_min_km', 'N/A')}/km, "
+            f"HR {main_run.get('avg_hr', 'N/A')}"
+        )
+    lines.append(
+        f"{len(det['strides'])} stride(s), detected from the watch's ACTIVE/REST laps "
+        f"(these are the efforts, not km splits):"
+    )
+    for i, st in enumerate(det["strides"], 1):
+        hr = f" | HR {st['avg_hr']} avg / {st['max_hr']} max" if st.get("avg_hr") else ""
+        lines.append(
+            f"  Stride {i}: {st['duration_s']:.0f} s, {st['distance_m']:.0f} m "
+            f"| {format_pace(st['speed'])}/km{hr}"
+        )
+    rests = [r["duration_s"] for r in det["rests"] if r["duration_s"]]
+    if rests:
+        lines.append(f"  Walk-backs between: {min(rests):.0f}–{max(rests):.0f} s each")
+    return "\n".join(lines)
+
+
 def compute_zone_distribution(hr_zones_json, splits_data, z2_min: int, z2_max: int) -> dict | None:
     """Return % time in Z1 / Z2 / Z3+ and combined easy (Z1+Z2).
 
@@ -546,6 +848,8 @@ def compute_easy_run_trend(plan: TrainingPlan, recent_runs: list[dict], n: int =
             d = date.fromisoformat(st[:10])
         except ValueError:
             continue
+        if detect_strides(run.get("splits_json")):
+            continue  # an add-on after the easy run, not an easy run of its own
         prescribed = plan.get_prescribed_run(d)
         if prescribed and prescribed.workout_type == "easy":
             easy_runs.append(run)
@@ -978,6 +1282,25 @@ COACHING STYLE:
                     f"as run, not missed"
                 )
 
+        # A short add-on of strides after the day's easy run, recorded as its own
+        # activity. Not a run to judge against the day's 7 km.
+        strides = None
+        main_run = None
+        if segment_workout(activity.get("splits_json", "")) is None:
+            strides = detect_strides(activity.get("splits_json", ""))
+        if strides:
+            earlier = [
+                a for a in self.db.get_activities_for_range(
+                    run_date.isoformat(), (run_date + timedelta(days=1)).isoformat())
+                if a.get("start_time", "") < start_time
+            ]
+            main_run = max(earlier, key=lambda a: a.get("distance_km") or 0, default=None)
+            prescribed_text = (
+                "This activity is the strides add-on recorded separately after the day's "
+                "run — do not compare it with the day's distance.\n  Day's prescription: "
+                + (prescribed.description.replace(chr(10), " ") if prescribed else "none")
+            )
+
         # Training status context
         ts = self.db.get_latest_training_status()
         training_status_text = format_training_status(ts)
@@ -988,13 +1311,26 @@ COACHING STYLE:
         recovery_text = format_recovery(run_date_wellness, run_date)
 
         # Run-quality metrics
+        workout = segment_workout(activity.get("splits_json", ""))
+        hr_band = None
+        if workout and prescribed and prescribed.workout_type == "tempo":
+            tempo_zone = next((pz for pz in self.plan.pace_zones if pz.type == "tempo"), None)
+            hr_band = parse_hr_band(prescribed.target_pace, tempo_zone.pace if tempo_zone else None)
         drift = compute_hr_drift(activity.get("splits_json", ""))
+        if workout or strides:
+            drift = None  # blends warm-up, recoveries and reps; the per-rep lines replace it
         if drift:
             drift_text = (
                 f"1st half {drift['first_half_pace']}/km @ {drift['first_half_hr']} bpm | "
                 f"2nd half {drift['second_half_pace']}/km @ {drift['second_half_hr']} bpm | "
                 f"decoupling {drift['decoupling_pct']}% "
                 f"({'aerobic drift' if drift['decoupling_pct'] > 5 else 'stable'})"
+            )
+        elif workout or strides:
+            drift_text = "Not applicable — strides add-on" if strides else (
+                "Not computed — this was a structured workout, so whole-run drift would "
+                "blend the warm-up and recoveries into the reps. Use the rep-to-rep "
+                "consistency line under WORKOUT STEPS instead"
             )
         else:
             drift_text = "Run too short to compute meaningfully"
@@ -1019,12 +1355,20 @@ COACHING STYLE:
                     "using the per-km splits"
                     if is_quality else "target ≥80% on easy runs"
                 )
+                if workout:
+                    target = (
+                        "whole run, including warm-up, recoveries and cool-down — not a "
+                        "measure of the reps; judge those from WORKOUT STEPS"
+                    )
                 zone_dist_text = (
                     f"Easy (Z1+Z2) {dist['easy_pct']}% ({target}) — "
                     f"breakdown: Z1 {dist['z1_pct']}% | Z2 {dist['z2_pct']}% | "
                     f"Z3+ {dist['z3plus_pct']}% "
                     f"[Z2 band = {z2_low}-{z2_high} bpm; {z2_provenance}]"
                 )
+
+        if strides:
+            zone_dist_text = "Not applicable — strides add-on (a few 20 s efforts with walk-backs)"
 
         # Load context
         acr = compute_acr(self.db, run_date)
@@ -1095,6 +1439,18 @@ COACHING STYLE:
         # Cadence + running dynamics against the runner's own recent baseline
         cadence_text = format_cadence_context(compute_cadence_context(activity, recent))
 
+        if workout:
+            splits_section = "WORKOUT STEPS:\n" + format_workout_structure(workout, hr_band)
+        elif strides:
+            splits_section = "STRIDES:\n" + format_strides(strides, main_run)
+        else:
+            splits_section = "SPLITS:\n" + format_splits(activity.get("splits_json", ""))
+        guidance = quality_session_guidance(
+            prescribed.workout_type if prescribed else None, workout is not None, hr_band,
+            strides=strides is not None,
+        )
+        guidance_section = f"\n{guidance}\n" if guidance else ""
+
         user_prompt = f"""Analyze this run and provide coaching feedback.
 
 TODAY'S RUN ({weekday_name}):
@@ -1138,12 +1494,11 @@ RECOVERY & READINESS (last available night):
 TRAINING STATUS:
 {training_status_text}
 
-SPLITS:
-{format_splits(activity.get('splits_json', ''))}
+{splits_section}
 
 PRESCRIBED FOR TODAY ({week_info}):
 {prescribed_text}
-
+{guidance_section}
 NEXT SCHEDULED RUNS (use these exact prescriptions for the look-ahead — don't infer them):
 {format_upcoming_runs(self.plan, run_date + timedelta(days=1), days=3)}
 
@@ -1165,7 +1520,7 @@ already logged or restate a tally that isn't actionable).
 
 ⏱️ **Duration caveat** [only if extrapolating] — Z2 pace decays with distance for this runner: holding the cap costs roughly 20-30 s/km more at 8 km than at 5 km, and more again beyond 10 km. So a Z2-compliant short run does NOT license the same pace on a 15-25 km long run. If you are drawing a conclusion about longer runs from a short one, say what the drift figure implies instead of projecting the pace. Otherwise OMIT.
 
-💬 **Subjective** [only if RPE/Feel diverges] — high RPE (≥7) or "Weak"/"Very Weak" feel WITH normal HR/pace (early fatigue/illness — flag it), low RPE (≤4) on a hard prescribed session (you had more to give), or a multi-run drift toward feeling worse. If RPE/Feel simply matches the run, OMIT — don't read the logged number back.
+💬 **Subjective** [only if RPE/Feel diverges] — high RPE (≥7) or "Weak"/"Very Weak" feel WITH normal HR/pace (early fatigue/illness — flag it), low RPE (≤4) on a hard prescribed session (you had more to give — but on a tempo, where the plan's feel is "comfortably hard", follow HOW TO JUDGE THIS SESSION instead), or a multi-run drift toward feeling worse. If RPE/Feel simply matches the run, OMIT — don't read the logged number back.
 
 📈 **Trend** [always] — if the easy-run trend shows HR-per-speed declining or drift% falling across runs, call out the fitness gain; if rising, flag it. If there isn't enough history yet, say so in one line. On a LONG run the signals that matter are HR drift and time in zone, not pace — a long run held in Z2 is a success at whatever pace that took.
 

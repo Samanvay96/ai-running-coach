@@ -37,7 +37,9 @@ from src.coach import (
     format_splits,
     format_weather,
     format_workout_structure,
+    format_load_flag,
     heat_note,
+    load_flag_status,
     parse_hr_band,
     quality_session_guidance,
     resolve_runner_today,
@@ -1334,3 +1336,119 @@ def test_strides_prompt_judges_strides_not_a_short_run(tmp_path):
 def test_main_easy_run_prompt_has_no_strides_handling(tmp_path):
     prompt = _analyze_prompt(tmp_path, {"type": "easy", "km": 8})
     assert "STRIDES:" not in prompt and "Never call it a stopped" not in prompt
+
+
+# ---------------- Review shape: lean by default ----------------
+#
+# Reviews ran 2,250–2,900 chars with 8–10 sections, restated the same ACR flag
+# on every run, and had a mandatory "Watch" that forced a criticism even on a
+# good run. The shape is now tiered; a standing load flag is only raised when it
+# appears or grows.
+
+
+def _load_db(tmp_path, loads: dict[str, float]):
+    db = Database(tmp_path / "load.db")
+    for i, (day, load) in enumerate(sorted(loads.items())):
+        db.conn.execute(
+            "INSERT INTO activities (activity_id, start_time, activity_type, distance_km, "
+            "duration_seconds, training_load) VALUES (?, ?, 'running', 8, 2800, ?)",
+            (i + 1, f"{day} 07:00:00", load))
+    db.conn.commit()
+    return db
+
+
+# Daily load of 10 from Jan 20 fills the 28-day chronic window: ACR ≈ 1.1.
+_BASE = {(date(2026, 1, 20) + __import__("datetime").timedelta(days=i)).isoformat(): 10
+         for i in range(38)}  # through Feb 26
+
+
+def test_load_flag_is_none_when_acr_is_in_range(tmp_path):
+    db = _load_db(tmp_path, {**_BASE, "2026-02-27": 10})
+    assert load_flag_status(db, date(2026, 2, 27)) is None
+    assert "none" in format_load_flag(None)
+
+
+def test_load_flag_is_new_when_acr_crosses_since_the_last_run(tmp_path):
+    db = _load_db(tmp_path, {**_BASE, "2026-02-27": 400})
+    flag = load_flag_status(db, date(2026, 2, 27))
+    assert flag["status"] == "NEW"
+    assert flag["prev_date"] == "2026-02-26"
+    assert "NEW" in format_load_flag(flag)
+
+
+def test_load_flag_is_ongoing_when_already_high_and_not_rising(tmp_path):
+    db = _load_db(tmp_path, {**_BASE, "2026-02-25": 400, "2026-02-27": 10})
+    flag = load_flag_status(db, date(2026, 2, 27))
+    assert flag["status"] == "ONGOING", flag
+    assert "do not repeat it" in format_load_flag(flag)
+
+
+def test_load_flag_is_worsening_when_it_climbs_further(tmp_path):
+    db = _load_db(tmp_path, {**_BASE, "2026-02-26": 300, "2026-02-27": 300})
+    flag = load_flag_status(db, date(2026, 2, 27))
+    assert flag["status"] == "WORSENING", flag
+    assert flag["ratio"] - flag["prev_ratio"] >= 0.15
+
+
+def test_load_flag_without_a_previous_run_counts_as_new(tmp_path):
+    db = _load_db(tmp_path, {"2026-02-01": 50, "2026-02-27": 400})
+    flag = load_flag_status(db, date(2026, 2, 27))
+    assert flag["status"] == "NEW" and flag["prev_ratio"] is None
+
+
+def test_review_prompt_is_tiered_with_no_mandatory_criticism(tmp_path):
+    prompt = _analyze_prompt(tmp_path, {"type": "easy", "km": 8})
+    for header in ("🎯 **Verdict** [always]", "💪 **What worked** [always]",
+                   "🔧 **One thing** [only if", "🚩 **Heads-up** [only if",
+                   "⏭️ **Next Up** [always]"):
+        assert header in prompt
+    assert "👀 **Watch**" not in prompt                  # the forced criticism
+    assert "📋 **Prescribed vs Actual**" not in prompt
+    assert "🔋 **Recovery & Load** [always]" not in prompt
+    assert "ON PLAN ≤ 600 characters" in prompt
+    assert "never hunt for something to say" in prompt
+    assert "Load flag:" in prompt
+    # Domain rules survive the reshape
+    assert "TIME IN ZONE" in prompt
+    assert "never a per-day" in prompt
+
+
+# ---------------- Output checks used by scripts/eval_reviews.py ----------------
+
+from scripts.eval_reviews import check_review, headers  # noqa: E402
+
+_GOOD = ("🎯 **Verdict**\n\nEasy 8 km, properly easy.\n\n"
+         "💪 **What worked**\n\nYou held the cap on the climbs.\n\n"
+         "⏭️ **Next Up**\n\nSunday 16 km long run.")
+
+
+def test_check_review_passes_a_short_on_plan_review():
+    assert headers(_GOOD) == ["Verdict", "What worked", "Next Up"]
+    assert check_review(_GOOD) == []
+
+
+def test_check_review_flags_old_style_sections_and_missing_ones():
+    text = _GOOD.replace("💪 **What worked**", "👀 **Watch**")
+    problems = check_review(text)
+    assert "unexpected section 'Watch'" in problems
+    assert "missing section 'What worked'" in problems
+
+
+def test_check_review_flags_length_by_tier():
+    padded = _GOOD + "\n\n" + "x" * 700
+    assert any("over the 600 limit" in p for p in check_review(padded))
+    with_fix = padded.replace("⏭️", "🔧 **One thing**\n\nTry it.\n\n⏭️")
+    assert not any("limit" in p for p in check_review(with_fix))   # 1,100 allowed
+
+
+def test_check_review_flags_commanding_language_and_double_corrections():
+    text = _GOOD.replace("You held", "You should hold") + "\n\n🔧 **One thing**\n\na\n\n🔧 **One thing**\n\nb"
+    problems = check_review(text)
+    assert "commanding language: you should" in problems
+    assert "more than one 'One thing' section" in problems
+
+
+def test_check_review_allows_a_predictive_should():
+    text = _GOOD.replace("properly easy.", "the rest of the run should stay in Z2.")
+    assert check_review(text) == []
+    assert check_review(_GOOD.replace("You held", "You must hold"))[0].startswith("commanding")

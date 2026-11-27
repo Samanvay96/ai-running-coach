@@ -503,8 +503,7 @@ def quality_session_guidance(
             "- Judge only: how many strides against the prescribed count, whether each was "
             "about 20 s, whether they were smooth rather than sprinted (compare their pace "
             "with the plan's own description of strides), and whether the walk-backs were "
-            "long enough for HR to come down. Keep it brief; in the Trend section say in "
-            "one line that it doesn't apply."
+            "long enough for HR to come down. Keep it brief."
         )
     if structured:
         rules.append(
@@ -712,6 +711,49 @@ def compute_acr(db: Database, today: date) -> dict | None:
         "chronic_28d": round(chronic, 1),
         "ratio": round(ratio, 2) if ratio is not None else None,
     }
+
+
+ACR_FLAG = 1.5
+ACR_WORSENING_STEP = 0.15
+
+
+def load_flag_status(db: Database, run_date: date) -> dict | None:
+    """Whether the ACR flag on this run is NEW, WORSENING or ONGOING.
+
+    Every review used to restate the same load flag, run after run, until it
+    read as noise. This compares ACR now with ACR on the previous run's day so
+    the review can raise a flag when it appears or grows and leave a standing
+    one to the morning brief and weekly review. None when ACR is in range or
+    there's no load history.
+    """
+    acr = compute_acr(db, run_date)
+    if not acr or acr["ratio"] is None or acr["ratio"] <= ACR_FLAG:
+        return None
+    earlier = db.get_activities_for_range(
+        (run_date - timedelta(days=14)).isoformat(), run_date.isoformat())
+    prev_date = date.fromisoformat(earlier[-1]["start_time"][:10]) if earlier else None
+    prev = compute_acr(db, prev_date) if prev_date else None
+    prev_ratio = prev["ratio"] if prev else None
+    if prev_ratio is None or prev_ratio <= ACR_FLAG:
+        status = "NEW"
+    elif acr["ratio"] - prev_ratio >= ACR_WORSENING_STEP:
+        status = "WORSENING"
+    else:
+        status = "ONGOING"
+    return {"status": status, "ratio": acr["ratio"], "prev_ratio": prev_ratio,
+            "prev_date": prev_date.isoformat() if prev_date else None}
+
+
+def format_load_flag(flag: dict | None) -> str:
+    if flag is None:
+        return "Load flag: none (ACR within range)"
+    if flag["status"] == "NEW":
+        return f"Load flag: NEW — ACR {flag['ratio']} has crossed {ACR_FLAG} since the last run"
+    if flag["status"] == "WORSENING":
+        return (f"Load flag: WORSENING — ACR {flag['ratio']}, up from {flag['prev_ratio']} "
+                f"at the last run ({flag['prev_date']})")
+    return (f"Load flag: ONGOING — ACR {flag['ratio']} vs {flag['prev_ratio']} at the last "
+            f"run ({flag['prev_date']}); already raised, not worsening — do not repeat it")
 
 
 def compute_mileage_delta(db: Database, today: date) -> dict:
@@ -1233,7 +1275,7 @@ zone data shows the effort was easy.
 COACHING STYLE:
 - Be encouraging but honest
 - Flag potential injury risks (HR drift, pace inconsistency, overtraining)
-- Keep messages concise and Telegram-friendly (under 2000 chars for run analysis)
+- Keep messages concise and Telegram-friendly (run reviews carry their own length limits)
 - Use specific numbers from their data
 - Compare actual vs prescribed when relevant
 - Suggest adjustments only when data warrants it
@@ -1377,6 +1419,7 @@ COACHING STYLE:
             f"sweet spot 0.8–1.3, >1.5 = injury risk)"
             if acr else "ACR: insufficient training-load history"
         )
+        load_flag_text = format_load_flag(load_flag_status(self.db, run_date))
         delta = compute_mileage_delta(self.db, run_date)
         delta_pct = delta.get("pct_delta")
         delta_text = (
@@ -1482,6 +1525,7 @@ RUNNING FORM:
 LOAD CONTEXT:
 - {acr_text}
 - {delta_text}
+- {load_flag_text}
 - Adherence: {adherence_text}
 - Weekly target: {weekly_target_text}
 
@@ -1505,41 +1549,87 @@ NEXT SCHEDULED RUNS (use these exact prescriptions for the look-ahead — don't 
 RECENT TRAINING:
 {format_recent_activities(recent)}
 
-Write the review using EXACTLY these sections, in this order, each under the bold
-header shown (with its leading emoji) — don't rename, reorder, merge, or add
-sections, and don't change a section's emoji. The ALWAYS sections appear every
-time. The [only if] sections are report-by-exception: include them only when
-their trigger is met and OMIT them entirely otherwise (don't echo data the runner
-already logged or restate a tally that isn't actionable).
+Everything above is evidence for you to weigh, not a checklist to report. The
+runner reads this on their phone straight after the run. Its job is to say the one
+or two things that matter — most metrics, most runs, need no mention at all.
 
-🎯 **Verdict** [always] — one line (e.g. "Solid easy run, right on target").
+STEP 1 — decide silently which kind of run this was (don't print the label):
+- ON PLAN: the session did its job; any deviation is ordinary noise. Most runs.
+- ONE ADJUSTMENT: it did its job, but one specific change would make the next
+  sessions better.
+- NEEDS ACTION: it missed its purpose in a way that should change what happens
+  next (e.g. an easy run spent mostly above Z2, tempo reps averaging above the band,
+  a long run cut well short).
+- CONCERN: possible illness, injury, pain or overload — high RPE or weak Feel with
+  normal HR/pace, a NEW or WORSENING load flag, or wellness well off baseline that
+  shows up in the run.
 
-📋 **Prescribed vs Actual** [always] — compare distance to what was prescribed, and report actual vs prescribed pace as an OBSERVATION. On an easy or long run, effort governs: if the zone breakdown met its target, a pace faster or slower than the plan's band is NOT a deviation, problem, or something to correct — say the run was easy and move on. The plan's pace band is an expectation of what the HR cap produces; the HR cap is the actual prescription. Only treat pace as a fault when the zone data says the effort was wrong too.
+STEP 2 — write it in this shape. [only if] sections are left out entirely otherwise.
 
-❤️ **HR & Effort** [always] — use HR drift % and the zone breakdown. Easy-run target is Z1+Z2 ≥80% (Z1 recovery counts as easy, not "too slow"); only flag "ran too hard" if Z3+ is meaningfully elevated (>15% on an easy run). Judge this on TIME IN ZONE, never on average HR: a run can average inside Z2 while spending most of it in Z3+ (this runner has logged runs averaging 150-152 with only 35-50% of the time actually easy), so an average HR inside the band is not evidence the run was easy. If temp ≥25°C (or ≥20°C + ≥70% humidity), discount HR drift — same effort shows higher HR in heat, not lost fitness.
+🎯 **Verdict** [always] — one sentence: what the session was and whether it did its
+job, with at most the one or two numbers that show it.
 
-⏱️ **Duration caveat** [only if extrapolating] — Z2 pace decays with distance for this runner: holding the cap costs roughly 20-30 s/km more at 8 km than at 5 km, and more again beyond 10 km. So a Z2-compliant short run does NOT license the same pace on a 15-25 km long run. If you are drawing a conclusion about longer runs from a short one, say what the drift figure implies instead of projecting the pace. Otherwise OMIT.
+💪 **What worked** [always] — one or two sentences of specific praise for a decision
+or behaviour in THIS run (e.g. held the HR cap on the climbs, took full walk-backs
+between strides) and why it matters for the goal. Never generic ("great job"),
+never about character. On a CONCERN run, one short sentence.
 
-💬 **Subjective** [only if RPE/Feel diverges] — high RPE (≥7) or "Weak"/"Very Weak" feel WITH normal HR/pace (early fatigue/illness — flag it), low RPE (≤4) on a hard prescribed session (you had more to give — but on a tempo, where the plan's feel is "comfortably hard", follow HOW TO JUDGE THIS SESSION instead), or a multi-run drift toward feeling worse. If RPE/Feel simply matches the run, OMIT — don't read the logged number back.
+🔧 **One thing** [only if ONE ADJUSTMENT or NEEDS ACTION] — exactly one change for
+the next session or two, with the reason. It must pass this test: the runner would
+actually train differently because of it. These do NOT pass: a 1–2 bpm brush with a
+ceiling, cadence within 3 spm of their usual, pace outside the band when the effort
+was right, drift the heat explains, anything merely "worth keeping an eye on". If
+nothing passes, leave the section out — never hunt for something to say.
 
-📈 **Trend** [always] — if the easy-run trend shows HR-per-speed declining or drift% falling across runs, call out the fitness gain; if rising, flag it. If there isn't enough history yet, say so in one line. On a LONG run the signals that matter are HR drift and time in zone, not pace — a long run held in Z2 is a success at whatever pace that took.
+🚩 **Heads-up** [only if CONCERN, a NEW or WORSENING load flag, or the week is off
+track] — the signal, what it means, and what to do about it. A load flag marked
+ONGOING is NOT repeated: the morning brief and weekly review carry it. Sleep, HRV
+and RHR belong here only if well off baseline AND plausibly visible in this run.
 
-🔋 **Recovery & Load** [always] — first ALWAYS state the latest night's sleep score, HRV (with its 7-day avg), and RHR, even when nominal; if the wellness data is flagged stale, say so and discount it. Then the load read: ACR and the trailing-7d volume delta share the same rolling window, so read them as ONE signal — never present them as a contradiction. Weigh WHY ACR is high: after a layoff the 28-day chronic base is depressed, so a high ratio can be a baseline artifact at low absolute volume — distinguish that from genuine ramping (rising absolute trailing-7d km), the real injury risk during a rebuild. Flag concerns: ACR >1.5, trailing-7d volume jump >10%, adherence <70%, or poor HRV/sleep.
+⏭️ **Next Up** [always] — one line: the next scheduled session, plus at most one cue.
 
-📅 **Weekly Target** [only if off track] — prescribed runs missed, or the runs still scheduled this week can't realistically close the gap. If on track, OMIT. Frame what's left as *prescribed runs remaining*, never a per-day average across calendar days (rest days exist; the runner doesn't run every day).
+LENGTH — hard limits, whole message: ON PLAN ≤ 600 characters; with One thing or
+Heads-up ≤ 1,100; never over 1,400. Shorter is better. Don't restate figures the
+runner already sees on the watch unless they carry the point.
 
-🏃 **Form** [only if it deviates] — cadence moved ≥3 spm from the runner's OWN recent baseline (in RUNNING FORM), framed as "down/up from your usual N" (never a generic target), OR ground contact / vertical oscillation sits notably outside the typical band shown, OR elevation shaped the run. Otherwise OMIT.
+VOICE:
+- When RPE/Feel is logged, start from how the run felt, then the data. On easy runs
+  keep numbers to a minimum — effort and feel are the point.
+- Give the reason for any suggestion and phrase it as an invitation ("if the foot's
+  fine, try…"), never a command. Don't use "must", "should" or "need to".
+- If the data and the runner's feel disagree, name it as a question, not a verdict
+  against them.
+- No balancing for its own sake: no compliment sandwich, and no manufactured flaw on
+  a good run. A good run gets a short, warm, specific review.
+- When you do correct something, tie it to the race goal and make clear it's within
+  reach.
 
-💪 **Best** [always] — one thing done well.
+JUDGEMENT RULES — use these to decide; don't recite them:
+- Easy and long runs: effort governs. The HR cap is the prescription; the plan's pace
+  band is only an expectation of what the cap produces. Pace outside the band is not
+  a deviation when the zone breakdown met its target. A long run held in Z2 is a
+  success at whatever pace that took.
+- Judge effort on TIME IN ZONE, never average HR (this runner has averaged 150–152
+  with only 35–50% of the time actually easy). Easy target is Z1+Z2 ≥ 80%; Z1 counts
+  as easy. "Ran too hard" needs Z3+ meaningfully elevated (> 15% on an easy run).
+- At ≥ 25°C (or ≥ 20°C and ≥ 70% humidity) discount HR drift — heat, not fitness.
+- Z2 pace decays with distance for this runner (~20–30 s/km slower at 8 km than
+  5 km, more beyond 10 km), so never project a short run's pace onto a long run.
+- Low RPE (≤ 4) on a hard session can mean more to give — except on a tempo, where
+  HOW TO JUDGE THIS SESSION applies. High RPE (≥ 7) or Weak/Very Weak Feel with
+  normal HR/pace is an early fatigue or illness signal.
+- Load: ACR and the trailing-7d delta are one signal, never a contradiction. After a
+  layoff a high ratio can be a depressed-baseline artifact at low absolute volume;
+  rising absolute km is the real risk.
+- Weekly target: frame what's left as prescribed runs remaining, never a per-day
+  average across calendar days.
+- Form only matters if cadence moved ≥ 3 spm from the runner's OWN baseline, ground
+  contact / oscillation sit outside the typical band, or elevation shaped the run.
+- Next Up: use the exact prescriptions under NEXT SCHEDULED RUNS.
 
-👀 **Watch** [always] — one thing to watch or improve.
-
-⏭️ **Next Up** [always] — brief look-ahead to the next scheduled run.
-
-EMOJIS — keep them deterministic and accessible, not decorative:
-- Each section header carries its fixed leading emoji above; never swap or add others to a header.
-- Inside the text, use ONLY this status set, and only to mark a genuine judgement: ✅ on target / good, ⚠️ worth watching, 🔴 a flag that needs action. Use them sparingly — at most one or two per section, never stacked.
-- Emojis must never replace words: every line has to read correctly with all emojis removed (they're scanning aids, not content).
+EMOJIS: each header keeps its fixed leading emoji above. In the text, use at most
+one status emoji in the whole message (✅ on target, ⚠️ worth watching, 🔴 needs
+action), and every line must read correctly with emojis removed.
 
 FORMATTING: put each bold header (with its emoji) on its OWN line, content on the
 next line(s), with a blank line between sections — never "**Header:** text…" inline."""

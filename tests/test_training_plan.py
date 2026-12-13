@@ -513,12 +513,18 @@ def test_real_plan_has_no_tennis(real):
 
 
 def test_real_plan_keeps_legs_off_the_day_before_key_runs(real):
-    """Leg strength never precedes any quality run, long run or race."""
+    """A full leg session never precedes a quality run, long run or race.
+
+    Wednesday's light leg work (bodyweight/bands) is allowed before Thursday's
+    quality run; nothing at all goes before the long run or a race.
+    """
     days = [(w.start_date + timedelta(days=i), w.day(i)) for w in real.weeks for i in range(7)]
     for (_, before), (d, run) in zip(days, days[1:]):
         text = before.description.lower()
-        if run.workout_type in ("long", "race", "intervals", "tempo", "mp_tempo"):
-            assert "leg strength" not in text, d
+        if run.workout_type in ("long", "race"):
+            assert "leg" not in text, d
+        elif run.workout_type in ("intervals", "tempo", "mp_tempo") and "leg strength" in text:
+            assert text.startswith("light leg"), d
 
 
 def test_real_plan_long_run_never_jumps_more_than_3km(real):

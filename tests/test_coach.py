@@ -1220,6 +1220,72 @@ def test_unstructured_tempo_still_gets_tempo_guidance_without_steps(tmp_path):
     assert "no warm-up or cool-down when those steps" not in prompt
 
 
+# ---------------- Marathon-pace sessions ----------------
+#
+# The MP zone keeps a pace in its pace column and the HR band in its HR column,
+# unlike tempo, so the band has to be read from there.
+
+_MP_LAPS = [_lap(1, 2000, 760, 138, 148, 0, "WARMUP"),
+            _lap(2, 5000, 1850, 158, 163, 1),
+            _lap(3, 2000, 780, 145, 152, 2, "COOLDOWN")]
+
+
+def _mp_prompt(tmp_path, splits, mp_hr="Low Zone 3, HR 155–160"):
+    from test_training_plan import _base_plan, _dump
+
+    raw = _base_plan()
+    mp = next(z for z in raw["zones"] if z["type"] == "mp")
+    mp.update(pace="6:05–6:10/km", hr=mp_hr)
+    raw["weeks"][0]["tue"] = {"type": "mp_tempo", "km": 9, "pace": "MP",
+                              "note": "2 km easy, 5 km @ MP, 2 km easy"}
+    plan = TrainingPlan(str(_dump(tmp_path / "p.yaml", raw)))
+    db = Database(tmp_path / "q.db")
+    c = Coach(api_key="test-key", plan=plan, db=db)
+    c.client = MagicMock()
+    _wire_stream(c.client, _response([_block("text", "ok")]))
+    c.analyze_run({
+        "start_time": "2026-03-03 08:00:00", "distance_km": 9.0, "duration_seconds": 3390,
+        "avg_pace_min_km": "6:17", "avg_hr": 151, "max_hr": 163,
+        "splits_json": splits, "hr_zones_json": _ZONES,
+    })
+    db.close()
+    return c.client.messages.stream.call_args.kwargs["messages"][-1]["content"]
+
+
+def test_structured_mp_run_is_judged_against_the_mp_zone_hr_band(tmp_path):
+    prompt = _mp_prompt(tmp_path, json.dumps({"lapDTOs": _MP_LAPS}))
+    assert "WORKOUT STEPS:" in prompt
+    assert "Against prescribed HR 155–160: rep 1 avg 158 inside the band" in prompt
+    assert "touched 3 over the 160 ceiling" in prompt
+    assert "AVERAGE HR against HR 155–160" in prompt
+    assert "PROVISIONAL" in prompt and "report the pace that band actually gave" in prompt
+    assert "Tempo is run by HR" not in prompt
+
+
+def test_unstructured_mp_run_points_at_the_mp_segment_km_splits(tmp_path):
+    prompt = _mp_prompt(tmp_path, _SPLITS)
+    assert "WORKOUT STEPS" not in prompt and "SPLITS:" in prompt
+    assert "AVERAGE HR against HR 155–160" in prompt
+    assert "km splits of the MP segment" in prompt
+
+
+def test_mp_run_without_a_band_in_the_plan_makes_no_band_claim(tmp_path):
+    prompt = _mp_prompt(tmp_path, json.dumps({"lapDTOs": _MP_LAPS}), mp_hr="Zone 3")
+    assert "Against prescribed" not in prompt
+    assert "against the MP HR band" in prompt
+
+
+def test_tempo_band_still_comes_from_the_tempo_zone_not_mp():
+    g = quality_session_guidance("tempo", True, (158, 168))
+    assert "AVERAGE HR against HR 158–168" in g and "PROVISIONAL" not in g
+
+
+def test_real_plan_mp_zone_carries_a_parseable_hr_band():
+    plan = _plan_or_skip()
+    mp = next(z for z in plan.pace_zones if z.type == "mp")
+    assert parse_hr_band(mp.pace, mp.hr_zone) is not None
+
+
 # ---------------- Strides add-ons ----------------
 #
 # Nov 24: a 7 km easy run, then "+ 4–6 × 20 s strides after" recorded as a second

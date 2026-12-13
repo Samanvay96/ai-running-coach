@@ -539,6 +539,24 @@ def quality_session_guidance(
             "means the band was sustainable — say that. It is not a control failure and "
             "not a reason to raise the band. RPE ≥7 on a tempo is the one that matters."
         )
+    elif workout_type == "mp_tempo":
+        band = f"HR {hr_band[0]}–{hr_band[1]}" if hr_band else "the MP HR band"
+        where = ("each rep's line in WORKOUT STEPS" if structured
+                 else "the km splits of the MP segment the note describes (not the warm-up "
+                      "or cool-down km)")
+        rules.append(
+            f"- MP is run by HR, and the plan's MP pace is PROVISIONAL — these sessions "
+            f"exist to calibrate it. Judge the MP segment from {where}: its AVERAGE HR "
+            f"against {band}. Then report the pace that band actually gave. Slower than "
+            f"the plan's MP with HR in band is information about the real MP, not a "
+            f"failure. Faster with HR in band says MP may be conservative."
+        )
+        rules.append(
+            "- Flag only: MP-segment HR averaging above the band (the provisional MP is "
+            "too ambitious, or the runner chased pace), or HR climbing steadily through the "
+            "segment for the same pace (not yet sustainable). A max a few bpm over the "
+            "ceiling is noise. MP should feel controlled — RPE 5–6; RPE ≥7 matters."
+        )
     elif workout_type == "intervals":
         rules.append(
             "- Intervals are run by effort, not HR (HR lags on short reps). Judge the "
@@ -1355,9 +1373,14 @@ COACHING STYLE:
         # Run-quality metrics
         workout = segment_workout(activity.get("splits_json", ""))
         hr_band = None
-        if workout and prescribed and prescribed.workout_type == "tempo":
-            tempo_zone = next((pz for pz in self.plan.pace_zones if pz.type == "tempo"), None)
-            hr_band = parse_hr_band(prescribed.target_pace, tempo_zone.pace if tempo_zone else None)
+        band_zone = {"tempo": "tempo", "mp_tempo": "mp"}.get(
+            prescribed.workout_type if prescribed else "")
+        if band_zone:
+            # Tempo keeps its band in the zone's pace ("HR 158–168"); MP keeps a pace
+            # there and its band in the HR column ("Low Zone 3, HR 155–160").
+            zone = next((pz for pz in self.plan.pace_zones if pz.type == band_zone), None)
+            hr_band = parse_hr_band(prescribed.target_pace,
+                                    zone.pace if zone else None, zone.hr_zone if zone else None)
         drift = compute_hr_drift(activity.get("splits_json", ""))
         if workout or strides:
             drift = None  # blends warm-up, recoveries and reps; the per-rep lines replace it

@@ -568,6 +568,78 @@ def quality_session_guidance(
 
 
 # ---------------------------------------------------------------------------
+# Long runs with a closing MP segment
+#
+# "Long 22 km — last 4 km @ MP": the easy part is judged like any long run, the
+# finish against the MP band. Whole-run drift and zone time would blend the two
+# and call the planned MP km drift.
+
+
+def split_finish(splits_data, finish_km: float) -> dict | None:
+    """Split a long run's laps into the easy part and the closing segment.
+
+    Uses the watch's workout steps when the run was a two-step workout (the
+    last step is the finish); otherwise takes laps from the end until they
+    cover `finish_km`. Returns {"easy", "finish": [laps], "source"} or None.
+    """
+    laps = [l for l in _splits_list(splits_data) if isinstance(l, dict) and l.get("distance")]
+    if not laps or finish_km <= 0:
+        return None
+    steps = [l.get("wktStepIndex") for l in laps]
+    if None not in steps and len(set(steps)) >= 2:
+        last = steps[-1]
+        cut = next(i for i in range(len(laps)) if all(s == last for s in steps[i:]))
+        source = "the watch's workout step"
+    else:
+        need, got, cut = finish_km * 1000 - 150, 0.0, len(laps)
+        while cut > 0 and got < need:
+            cut -= 1
+            got += laps[cut]["distance"]
+        source = f"the last {finish_km:g} km of laps"
+    easy, finish = laps[:cut], laps[cut:]
+    if len(easy) < 4 or not finish:
+        return None
+    return {"easy": easy, "finish": finish, "source": source}
+
+
+def format_finish(split: dict, finish_label: str, hr_band: tuple[int, int] | None) -> str:
+    easy, fin = _group_phase(split["easy"]), _group_phase(split["finish"])
+    lines = [
+        f"From {split['source']}:",
+        f"  Easy part: {easy['distance_m'] / 1000:.1f} km @ {format_pace(easy['speed'])}/km, "
+        f"HR {easy['avg_hr']} avg / {easy['max_hr']} max",
+        f"  Finish ({finish_label}): {fin['distance_m'] / 1000:.2f} km in {_mmss(fin['duration_s'])} "
+        f"@ {format_pace(fin['speed'])}/km, HR {fin['avg_hr']} avg / {fin['max_hr']} max",
+    ]
+    if hr_band and fin["avg_hr"]:
+        lo, hi = hr_band
+        where = ("below the band" if fin["avg_hr"] < lo
+                 else "above the band" if fin["avg_hr"] > hi else "inside the band")
+        lines.append(f"  Finish against MP HR {lo}–{hi}: avg {fin['avg_hr']} {where}")
+    per_km = [f"{format_pace(l['averageSpeed'])} @ {round(l['averageHR'])}"
+              for l in split["finish"] if l.get("averageSpeed") and l.get("averageHR")
+              and l["distance"] >= 500]
+    if per_km:
+        lines.append("  Finish laps (pace @ HR): " + " | ".join(per_km))
+    return "\n".join(lines)
+
+
+FINISH_GUIDANCE = (
+    "HOW TO JUDGE THIS SESSION:\n"
+    "- A long run with a planned faster finish. Judge it in two parts. The easy part "
+    "like any long run: time in Z2 and the drift line (computed on the easy part "
+    "only). The finish from the LONG RUN FINISH section: its average HR against the "
+    "MP band, and the pace that band gave.\n"
+    "- The whole-run zone percentages include the finish, so Z3 time roughly equal "
+    "to the finish's duration is the plan working, not a control failure. Don't "
+    "apply the ≥80% easy target to the whole run.\n"
+    "- The MP pace is PROVISIONAL. Slower than it with HR in band is information "
+    "about the real MP, not a failure; HR above the band on tired legs says the "
+    "finish was too ambitious. Report the pace the band gave."
+)
+
+
+# ---------------------------------------------------------------------------
 # Strides add-ons
 #
 # Easy days end with "4–6 × 20 s strides", which the runner records as a second,
@@ -1381,7 +1453,19 @@ COACHING STYLE:
             zone = next((pz for pz in self.plan.pace_zones if pz.type == band_zone), None)
             hr_band = parse_hr_band(prescribed.target_pace,
                                     zone.pace if zone else None, zone.hr_zone if zone else None)
-        drift = compute_hr_drift(activity.get("splits_json", ""))
+        # A long run with a closing MP (or other) segment: split it off so drift
+        # and the easy-part numbers aren't polluted by the planned faster km.
+        finish = None
+        finish_band = None
+        if (not workout and not strides and prescribed and prescribed.workout_type == "long"
+                and prescribed.finish_km and prescribed.finish_pace):
+            finish = split_finish(activity.get("splits_json", ""), prescribed.finish_km)
+            if finish and prescribed.finish_pace.upper() == "MP":
+                mp_zone = next((pz for pz in self.plan.pace_zones if pz.type == "mp"), None)
+                finish_band = parse_hr_band(mp_zone.pace, mp_zone.hr_zone) if mp_zone else None
+        drift = compute_hr_drift(finish["easy"] if finish else activity.get("splits_json", ""))
+        if drift and finish:
+            drift["easy_part_only"] = True
         if workout or strides:
             drift = None  # blends warm-up, recoveries and reps; the per-rep lines replace it
         if drift:
@@ -1391,6 +1475,8 @@ COACHING STYLE:
                 f"decoupling {drift['decoupling_pct']}% "
                 f"({'aerobic drift' if drift['decoupling_pct'] > 5 else 'stable'})"
             )
+            if drift.get("easy_part_only"):
+                drift_text += " — easy part only, the planned finish excluded"
         elif workout or strides:
             drift_text = "Not applicable — strides add-on" if strides else (
                 "Not computed — this was a structured workout, so whole-run drift would "
@@ -1420,6 +1506,12 @@ COACHING STYLE:
                     "using the per-km splits"
                     if is_quality else "target ≥80% on easy runs"
                 )
+                if finish:
+                    target = (
+                        "whole run, including the planned faster finish — Z3 about as long "
+                        "as the finish is expected; judge the easy part from the drift line "
+                        "and LONG RUN FINISH"
+                    )
                 if workout:
                     target = (
                         "whole run, including warm-up, recoveries and cool-down — not a "
@@ -1511,10 +1603,15 @@ COACHING STYLE:
             splits_section = "STRIDES:\n" + format_strides(strides, main_run)
         else:
             splits_section = "SPLITS:\n" + format_splits(activity.get("splits_json", ""))
+        if finish:
+            label = f"last {prescribed.finish_km:g} km @ {prescribed.finish_pace}"
+            splits_section += "\n\nLONG RUN FINISH:\n" + format_finish(finish, label, finish_band)
         guidance = quality_session_guidance(
             prescribed.workout_type if prescribed else None, workout is not None, hr_band,
             strides=strides is not None,
         )
+        if finish:
+            guidance = FINISH_GUIDANCE
         guidance_section = f"\n{guidance}\n" if guidance else ""
 
         user_prompt = f"""Analyze this run and provide coaching feedback.

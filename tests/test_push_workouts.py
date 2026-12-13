@@ -123,3 +123,34 @@ def test_every_quality_session_in_the_real_plan_builds():
         w = build_workout(wtype, note)
         # One name must always mean one workout: the push reuses by name.
         assert names.setdefault(w["workoutName"], w["workoutSegments"]) == w["workoutSegments"], d
+
+
+def test_long_finish_is_two_plain_steps_so_the_coach_splits_it():
+    import json
+
+    from src.coach import segment_workout
+    from scripts.push_workouts import build_long_finish
+
+    w = build_long_finish(22, 4, (155, 160))
+    assert w["workoutName"] == "Long 22km + 4km MP 155-160"
+    easy, mp = w["workoutSegments"][0]["workoutSteps"]
+    assert [easy["stepType"]["stepTypeKey"], mp["stepType"]["stepTypeKey"]] == ["interval", "interval"]
+    assert easy["endConditionValue"] == 18000 and easy["targetValueTwo"] == 150
+    assert mp["endConditionValue"] == 4000 and (mp["targetValueOne"], mp["targetValueTwo"]) == (155, 160)
+    # What the watch records for it must not be read as a rep workout.
+    laps = [{"distance": 1000, "duration": 410, "averageHR": 142, "maxHR": 146,
+             "averageSpeed": 2.44, "intensityType": "INTERVAL", "wktStepIndex": 0}] * 18
+    laps += [{"distance": 1000, "duration": 365, "averageHR": 157, "maxHR": 160,
+              "averageSpeed": 2.74, "intensityType": "INTERVAL", "wktStepIndex": 1}] * 4
+    assert segment_workout(json.dumps(laps)) is None
+
+
+def test_real_plan_long_runs_with_mp_finish_are_found():
+    from test_coach import _plan_or_skip
+
+    from scripts.push_workouts import _mp_band, long_finish_sessions
+
+    plan = _plan_or_skip()
+    found = long_finish_sessions(plan, date(2027, 1, 4), date(2027, 1, 17))
+    assert [(d.isoformat(), r.finish_km) for d, r in found] == [("2027-01-10", 4.0), ("2027-01-17", 6.0)]
+    assert _mp_band(plan) == (155, 160)

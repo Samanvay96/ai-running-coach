@@ -44,6 +44,7 @@ from src.coach import (
     quality_session_guidance,
     resolve_runner_today,
     segment_workout,
+    split_finish,
 )
 from src.config import DB_PATH, TRAINING_PLAN_PATH
 from src.db import Database
@@ -1284,6 +1285,86 @@ def test_real_plan_mp_zone_carries_a_parseable_hr_band():
     plan = _plan_or_skip()
     mp = next(z for z in plan.pace_zones if z.type == "mp")
     assert parse_hr_band(mp.pace, mp.hr_zone) is not None
+
+
+# ---------------- Long runs with an MP finish ----------------
+
+
+def _long_laps(steps=False):
+    def lap(i, sec, hr, step):
+        return {"lapIndex": i, "distance": 1000.0, "duration": sec, "averageHR": hr,
+                "maxHR": hr + 4, "averageSpeed": 1000 / sec,
+                "wktStepIndex": step if steps else None, "intensityType": "ACTIVE"}
+    easy = [lap(i, 410, 140 + i // 4, 0) for i in range(1, 17)]   # 16 km @ 6:50, HR 140-144
+    mp = [lap(16 + i, 365, 157 + i // 3, 1) for i in range(1, 5)]  # 4 km @ 6:05, HR 157-158
+    return easy + mp
+
+
+def test_split_finish_by_distance_from_the_end():
+    sp = split_finish(json.dumps(_long_laps()), 4)
+    assert len(sp["easy"]) == 16 and len(sp["finish"]) == 4
+    assert "last 4 km" in sp["source"]
+
+
+def test_split_finish_prefers_the_workout_step():
+    laps = _long_laps(steps=True)
+    laps[-5]["wktStepIndex"] = 1  # the runner started the MP step a km early
+    sp = split_finish(json.dumps(laps), 4)
+    assert len(sp["finish"]) == 5 and "workout step" in sp["source"]
+
+
+def test_split_finish_gives_up_on_a_short_run():
+    assert split_finish(json.dumps(_long_laps()[-6:]), 4) is None
+    assert split_finish(json.dumps(_long_laps()), 0) is None
+
+
+def _long_prompt(tmp_path, laps, finish_pace="MP"):
+    from test_training_plan import _base_plan, _dump
+
+    raw = _base_plan()
+    mp = next(z for z in raw["zones"] if z["type"] == "mp")
+    mp.update(pace="6:05–6:10/km", hr="Low Zone 3, HR 155–160")
+    raw["weeks"][0]["sat"] = {"type": "long", "km": 20, "finish": {"km": 4, "pace": finish_pace}}
+    plan = TrainingPlan(str(_dump(tmp_path / "p.yaml", raw)))
+    db = Database(tmp_path / "q.db")
+    c = Coach(api_key="test-key", plan=plan, db=db)
+    c.client = MagicMock()
+    _wire_stream(c.client, _response([_block("text", "ok")]))
+    c.analyze_run({
+        "start_time": "2026-03-07 08:00:00", "distance_km": 20.0, "duration_seconds": 8020,
+        "avg_pace_min_km": "6:41", "avg_hr": 145, "max_hr": 162,
+        "splits_json": json.dumps(laps), "hr_zones_json": _ZONES,
+    })
+    db.close()
+    return c.client.messages.stream.call_args.kwargs["messages"][-1]["content"]
+
+
+def test_long_run_with_mp_finish_is_judged_in_two_parts(tmp_path):
+    prompt = _long_prompt(tmp_path, _long_laps())
+    assert "LONG RUN FINISH:" in prompt
+    assert "Easy part: 16.0 km @ 6:50/km" in prompt
+    assert "Finish (last 4 km @ MP): 4.00 km" in prompt and "@ 6:05/km" in prompt
+    assert "Finish against MP HR 155–160: avg 158 inside the band" in prompt
+    assert "easy part only, the planned finish excluded" in prompt
+    assert "Judge it in two parts" in prompt
+    assert "including the planned faster finish" in prompt
+
+
+def test_structured_long_run_with_mp_finish_is_not_read_as_a_workout(tmp_path):
+    prompt = _long_prompt(tmp_path, _long_laps(steps=True))
+    assert "WORKOUT STEPS" not in prompt and "warm-up" not in prompt.split("SPLITS:")[1][:2000]
+    assert "From the watch's workout step" in prompt
+    assert "Finish against MP HR 155–160" in prompt
+
+
+def test_finish_at_a_set_pace_makes_no_band_claim(tmp_path):
+    prompt = _long_prompt(tmp_path, _long_laps(), finish_pace="6:45/km")
+    assert "LONG RUN FINISH:" in prompt and "Finish against MP" not in prompt
+
+
+def test_plain_long_run_has_no_finish_section(tmp_path):
+    prompt = _analyze_prompt(tmp_path, {"type": "long", "km": 8})
+    assert "LONG RUN FINISH" not in prompt and "easy part only" not in prompt
 
 
 # ---------------- Strides add-ons ----------------

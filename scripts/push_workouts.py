@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turn the plan's quality sessions into Garmin workouts and schedule them.
+"""Turn the plan's quality sessions and MP-finish long runs into Garmin workouts.
 
 Reads each tempo / intervals / MP session between two dates from plan.yaml,
 builds a structured Garmin workout from its note (warm-up, pickups, a repeat
@@ -160,6 +160,48 @@ def build_workout(workout_type: str, note: str) -> dict:
     }
 
 
+def build_long_finish(km: float, finish_km: float, hr_band: tuple[int, int]) -> dict:
+    """A long run with a closing MP segment: an easy step, then the MP step.
+
+    Exactly two steps and no warm-up/cool-down labels, so the coach splits the
+    run at the step boundary instead of reading it as a rep workout.
+    """
+    st = _Steps()
+    easy_km = km - finish_km
+    steps = [
+        st.step("interval", "distance", easy_km * 1000.0, hr=(100, 150),
+                desc="Easy, HR ≤150. Gel every 40 min from km 8"),
+        st.step("interval", "distance", finish_km * 1000.0, hr=hr_band,
+                desc="MP by HR — ease in over the first km"),
+    ]
+    name = f"Long {km:g}km + {finish_km:g}km MP {hr_band[0]}-{hr_band[1]}"
+    note = (f"{easy_km:g} km easy (HR ≤150, gel every 40 min from km 8), then the last "
+            f"{finish_km:g} km at MP by HR {hr_band[0]}–{hr_band[1]}.")
+    return {
+        "workoutName": name, "description": note, "sportType": _RUNNING,
+        "workoutSegments": [{"segmentOrder": 1, "sportType": _RUNNING, "workoutSteps": steps}],
+    }
+
+
+def long_finish_sessions(plan, start: date, end: date) -> list[tuple[date, object]]:
+    """Long runs that close with an MP segment."""
+    out = []
+    d = start
+    while d <= end:
+        run = plan.get_prescribed_run(d)
+        if (run and run.workout_type == "long" and run.finish_km
+                and run.finish_pace.upper() == "MP"):
+            out.append((d, run))
+        d += timedelta(days=1)
+    return out
+
+
+def _mp_band(plan) -> tuple[int, int] | None:
+    zone = next((z for z in plan.pace_zones if z.type == "mp"), None)
+    m = re.search(r"HR (\d{3})–(\d{3})", f"{zone.pace} {zone.hr_zone}") if zone else None
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
 def _note(description: str) -> str:
     # "Tempo 10 km @ HR 158–168 — <note>": the label and pace never contain " — ".
     return description.split(" — ", 1)[1] if " — " in description else ""
@@ -202,6 +244,13 @@ def main() -> int:
             built.append((day, build_workout(wtype, note)))
         except ValueError as e:
             print(f"{day} {wtype}: SKIPPED ({e}) — note: {note[:80]}")
+    band = _mp_band(plan)
+    for day, run in long_finish_sessions(plan, args.start, args.end):
+        if band:
+            built.append((day, build_long_finish(run.distance_km, run.finish_km, band)))
+        else:
+            print(f"{day} long: SKIPPED (no HR band on the MP zone)")
+    built.sort(key=lambda b: b[0])
     for day, w in built:
         print(f"{day} {day.strftime('%a')}: {w['workoutName']}")
     if not args.apply:

@@ -995,7 +995,7 @@ def test_easy_prompt_keeps_the_easy_run_zone_target(tmp_path):
 
 def test_model_is_sonnet_5_5():
     from src.coach import MODEL
-    assert MODEL == "claude-sonnet-5-5"
+    assert MODEL == "claude-sonnet-5-6"
 
 
 def test_extract_text_reports_a_refusal_instead_of_returning_a_fragment():
@@ -1020,7 +1020,7 @@ def test_chat_pins_low_effort(coach):
     coach.client.messages.create.return_value = _response([_block("text", "ok")])
     coach.chat("hi")
     kw = coach.client.messages.create.call_args.kwargs
-    assert kw["model"] == "claude-sonnet-5-5"
+    assert kw["model"] == "claude-sonnet-5-6"
     assert kw["output_config"] == {"effort": "low"}
 
 
@@ -1031,7 +1031,7 @@ def test_morning_brief_pins_low_effort(shift_env):
     c.client.messages.create.return_value = _response([_block("text", "Stick with plan.")])
     assert c.morning_brief(date(2026, 3, 3)) == "Stick with plan."
     kw = c.client.messages.create.call_args.kwargs
-    assert kw["model"] == "claude-sonnet-5-5"
+    assert kw["model"] == "claude-sonnet-5-6"
     assert kw["output_config"] == {"effort": "low"}
     assert kw["max_tokens"] == 2048
 
@@ -1047,7 +1047,7 @@ def test_analyze_run_keeps_medium_effort_and_headroom(shift_env):
         "splits_json": "[]", "hr_zones_json": None,
     })
     kw = stream.call_args.kwargs
-    assert kw["model"] == "claude-sonnet-5-5"
+    assert kw["model"] == "claude-sonnet-5-6"
     assert kw["output_config"] == {"effort": "medium"}
     assert kw["thinking"] == {"type": "adaptive"}
     assert kw["max_tokens"] == 8192

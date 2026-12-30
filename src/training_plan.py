@@ -22,6 +22,8 @@ the base-60 integer 405):
         sat: {type: long, km: 22, finish: {km: 3, pace: "6:45/km"}, note: "..."}
 
 A missing day is rest. Session keys: type, km, pace, finish, note, name.
+A finish can be split: {km: 10, pace: "MP", blocks: 2, easy: 1} is 2 × 5 km with
+1 km easy between — `km` counts the fast running only.
 """
 import re
 from collections.abc import Iterable
@@ -53,6 +55,15 @@ class PrescribedRun:
     description: str        # Human-readable prescription, fed to prompts
     finish_km: float = 0.0  # Closing segment, e.g. "last 3 km @ MP (6:45)" -> 3.0
     finish_pace: str = ""   # ...and "6:45/km"
+    finish_blocks: int = 1  # >1 splits finish_km into equal blocks...
+    finish_easy_km: float = 0.0  # ...with this much easy running between them
+
+    def finish_label(self) -> str:
+        if self.finish_blocks > 1:
+            span = self.finish_km + (self.finish_blocks - 1) * self.finish_easy_km
+            return (f"last {span:g} km: {self.finish_blocks} × {self.finish_km / self.finish_blocks:g} km "
+                    f"@ {self.finish_pace}, {self.finish_easy_km:g} km easy between")
+        return f"last {self.finish_km:g} km @ {self.finish_pace}"
 
     def pace_brief(self) -> str:
         """Pace prescription in one phrase, including any closing segment.
@@ -65,7 +76,7 @@ class PrescribedRun:
             parts.append(self.target_pace)
         if self.finish_pace:
             parts.append(
-                f"last {self.finish_km:g} km @ {self.finish_pace}"
+                self.finish_label()
                 if self.finish_km else f"finish @ {self.finish_pace}"
             )
         return ", ".join(parts) if parts else "no pace given"
@@ -377,13 +388,19 @@ class TrainingPlan:
             raise PlanError(f"{where}.km: must be positive")
         note = _optional(s, "note", where, str, "")
 
-        finish_km, finish_pace = 0.0, ""
+        finish_km, finish_pace, blocks, easy_km = 0.0, "", 1, 0.0
         finish = _optional(s, "finish", where, dict)
         if finish is not None:
             finish_km = float(_require(finish, "km", f"{where}.finish", _NUM))
             finish_pace = _pace(finish, "pace", f"{where}.finish")
             if not finish_pace:
                 raise PlanError(f"{where}.finish: missing 'pace'")
+            blocks = _optional(finish, "blocks", f"{where}.finish", int, 1)
+            easy_km = float(_optional(finish, "easy", f"{where}.finish", _NUM, 0))
+            if blocks < 1 or (blocks > 1) != (easy_km > 0):
+                raise PlanError(f"{where}.finish: 'blocks' (2 or more) and 'easy' go together")
+            if finish_km + (blocks - 1) * easy_km >= km:
+                raise PlanError(f"{where}.finish: longer than the run")
 
         pace = _pace(s, "pace", where)
         if wtype == "race":
@@ -397,11 +414,13 @@ class TrainingPlan:
             if not pace:
                 pace = self._zone_pace(wtype, km)
             desc = f"{_LABEL[wtype]} {km:g} km" + (f" @ {pace}" if pace else "")
+        run = PrescribedRun(wtype, km, pace, desc, finish_km=finish_km, finish_pace=finish_pace,
+                            finish_blocks=blocks, finish_easy_km=easy_km)
         if finish_pace:
-            desc += f" — last {finish_km:g} km @ {finish_pace}"
+            run.description += f" — {run.finish_label()}"
         if note:
-            desc += f" — {note}"
-        return PrescribedRun(wtype, km, pace, desc, finish_km=finish_km, finish_pace=finish_pace)
+            run.description += f" — {note}"
+        return run
 
     def _zone_pace(self, workout_type: str, km: float = 0.0) -> str:
         """Default pace for a workout type: the zone whose km band fits, else

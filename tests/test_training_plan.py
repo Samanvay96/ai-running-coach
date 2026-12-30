@@ -440,6 +440,26 @@ def test_non_run_days_never_absorb_a_shifted_run(tmp_path):
     assert p.weeks[0].run_slots() == []
 
 
+def _with_finish(tmp_path, finish):
+    raw = _base_plan()
+    raw["weeks"][0]["sat"] = {"type": "long", "km": 20, "finish": finish}
+    return TrainingPlan(str(_dump(tmp_path / "split.yaml", raw))).weeks[0].saturday
+
+
+def test_split_finish_reads_as_blocks(tmp_path):
+    run = _with_finish(tmp_path, {"km": 6, "pace": "MP", "blocks": 2, "easy": 1})
+    assert (run.finish_km, run.finish_blocks, run.finish_easy_km) == (6, 2, 1)
+    assert "last 7 km: 2 × 3 km @ MP, 1 km easy between" in run.description
+    assert "last 7 km: 2 × 3 km @ MP" in run.pace_brief()
+
+
+@pytest.mark.parametrize("extra", [{"blocks": 2}, {"easy": 1}, {"blocks": 0, "easy": 1},
+                                   {"blocks": 2, "easy": 14}])
+def test_bad_split_finish_is_refused(tmp_path, extra):
+    with pytest.raises(PlanError, match="finish"):
+        _with_finish(tmp_path, {"km": 6, "pace": "MP", **extra})
+
+
 # --- The real plan (skips in a fresh clone) ---
 
 

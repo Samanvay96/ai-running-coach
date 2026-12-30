@@ -613,17 +613,22 @@ def quality_session_guidance(
 # and call the planned MP km drift.
 
 
-def split_finish(splits_data, finish_km: float) -> dict | None:
+def split_finish(splits_data, finish_km: float, blocks: int = 1, easy_km: float = 0.0) -> dict | None:
     """Split a long run's laps into the easy part and the closing segment.
 
     Uses the watch's workout steps when the run was a two-step workout (the
     last step is the finish); otherwise takes laps from the end until they
     cover `finish_km`. Returns {"easy", "finish": [laps], "source"} or None.
+
+    With `blocks` > 1 the finish is that many equal blocks with `easy_km` between
+    them: "finish" holds only the blocks' laps, and "blocks" lists them one by one.
     """
     laps = [l for l in _splits_list(splits_data) if isinstance(l, dict) and l.get("distance")]
     if not laps or finish_km <= 0:
         return None
     steps = [l.get("wktStepIndex") for l in laps]
+    if blocks > 1:
+        return _split_finish_blocks(laps, steps, finish_km / blocks, blocks, easy_km)
     if None not in steps and len(set(steps)) >= 2:
         last = steps[-1]
         cut = next(i for i in range(len(laps)) if all(s == last for s in steps[i:]))
@@ -640,6 +645,35 @@ def split_finish(splits_data, finish_km: float) -> dict | None:
     return {"easy": easy, "finish": finish, "source": source}
 
 
+def _split_finish_blocks(laps, steps, block_km: float, blocks: int, easy_km: float) -> dict | None:
+    by_step: list[list[dict]] = []
+    for i, lap in enumerate(laps):
+        if i and steps[i] == steps[i - 1]:
+            by_step[-1].append(lap)
+        else:
+            by_step.append([lap])
+    if None not in steps and len(by_step) == 2 * blocks:
+        easy, parts = by_step[0], by_step[1::2]
+        source = "the watch's workout steps"
+    else:
+        parts, end = [], len(laps)
+        for i in range(2 * blocks - 1):  # block, easy, block ... backwards from the end
+            need, got, cut = (easy_km if i % 2 else block_km) * 1000 - 150, 0.0, end
+            while cut > 0 and got < need:
+                cut -= 1
+                got += laps[cut]["distance"]
+            if got < need:
+                return None
+            if i % 2 == 0:
+                parts.insert(0, laps[cut:end])
+            end = cut
+        easy = laps[:end]
+        source = f"the last {blocks * block_km + (blocks - 1) * easy_km:g} km of laps"
+    if len(easy) < 4:
+        return None
+    return {"easy": easy, "finish": [l for p in parts for l in p], "source": source, "blocks": parts}
+
+
 def format_finish(split: dict, finish_label: str, hr_band: tuple[int, int] | None) -> str:
     easy, fin = _group_phase(split["easy"]), _group_phase(split["finish"])
     lines = [
@@ -654,6 +688,12 @@ def format_finish(split: dict, finish_label: str, hr_band: tuple[int, int] | Non
         where = ("below the band" if fin["avg_hr"] < lo
                  else "above the band" if fin["avg_hr"] > hi else "inside the band")
         lines.append(f"  Finish against MP HR {lo}–{hi}: avg {fin['avg_hr']} {where}")
+    for i, laps in enumerate(split.get("blocks", []), 1):
+        b = _group_phase(laps)
+        lines.append(f"  Block {i}: {b['distance_m'] / 1000:.2f} km @ {format_pace(b['speed'])}/km, "
+                     f"HR {b['avg_hr']} avg / {b['max_hr']} max")
+    if split.get("blocks"):
+        lines.append("  The easy running between blocks is planned and left out of the finish figures.")
     per_km = [f"{format_pace(l['averageSpeed'])} @ {round(l['averageHR'])}"
               for l in split["finish"] if l.get("averageSpeed") and l.get("averageHR")
               and l["distance"] >= 500]
@@ -1495,9 +1535,13 @@ COACHING STYLE:
         # and the easy-part numbers aren't polluted by the planned faster km.
         finish = None
         finish_band = None
-        if (not workout and not strides and prescribed and prescribed.workout_type == "long"
-                and prescribed.finish_km and prescribed.finish_pace):
-            finish = split_finish(activity.get("splits_json", ""), prescribed.finish_km)
+        if (not strides and prescribed and prescribed.workout_type == "long"
+                and prescribed.finish_km and prescribed.finish_pace
+                and (not workout or prescribed.finish_blocks > 1)):
+            finish = split_finish(activity.get("splits_json", ""), prescribed.finish_km,
+                                  prescribed.finish_blocks, prescribed.finish_easy_km)
+            if finish:
+                workout = None  # split MP blocks look like reps; it is still a long run
             if finish and prescribed.finish_pace.upper() == "MP":
                 mp_zone = next((pz for pz in self.plan.pace_zones if pz.type == "mp"), None)
                 finish_band = parse_hr_band(mp_zone.pace, mp_zone.hr_zone) if mp_zone else None
@@ -1642,7 +1686,7 @@ COACHING STYLE:
         else:
             splits_section = "SPLITS:\n" + format_splits(activity.get("splits_json", ""))
         if finish:
-            label = f"last {prescribed.finish_km:g} km @ {prescribed.finish_pace}"
+            label = prescribed.finish_label()
             splits_section += "\n\nLONG RUN FINISH:\n" + format_finish(finish, label, finish_band)
         guidance = quality_session_guidance(
             prescribed.workout_type if prescribed else None, workout is not None, hr_band,

@@ -1375,13 +1375,13 @@ def test_split_finish_gives_up_on_a_short_run():
     assert split_finish(json.dumps(_long_laps()), 0) is None
 
 
-def _long_prompt(tmp_path, laps, finish_pace="MP"):
+def _long_prompt(tmp_path, laps, finish_pace="MP", finish=None):
     from test_training_plan import _base_plan, _dump
 
     raw = _base_plan()
     mp = next(z for z in raw["zones"] if z["type"] == "mp")
     mp.update(pace="6:05–6:10/km", hr="Low Zone 3, HR 155–160")
-    raw["weeks"][0]["sat"] = {"type": "long", "km": 20, "finish": {"km": 4, "pace": finish_pace}}
+    raw["weeks"][0]["sat"] = {"type": "long", "km": 20, "finish": finish or {"km": 4, "pace": finish_pace}}
     plan = TrainingPlan(str(_dump(tmp_path / "p.yaml", raw)))
     db = Database(tmp_path / "q.db")
     c = Coach(api_key="test-key", plan=plan, db=db)
@@ -1422,6 +1422,45 @@ def test_finish_at_a_set_pace_makes_no_band_claim(tmp_path):
 def test_plain_long_run_has_no_finish_section(tmp_path):
     prompt = _analyze_prompt(tmp_path, {"type": "long", "km": 8})
     assert "LONG RUN FINISH" not in prompt and "easy part only" not in prompt
+
+
+def _split_laps(steps=False, step_no=(0, 1, 2, 3)):
+    """13 km easy, then 3 km @ MP, 1 km easy, 3 km @ MP."""
+    out = []
+    for n, sec, hr, step in ((13, 410, 142, 0), (3, 365, 157, 1), (1, 430, 146, 2), (3, 367, 159, 3)):
+        out += [{"distance": 1000.0, "duration": sec, "averageHR": hr, "maxHR": hr + 3,
+                 "averageSpeed": 1000 / sec, "intensityType": "ACTIVE",
+                 "wktStepIndex": step_no[step] if steps else None} for _ in range(n)]
+    return out
+
+
+def _split_prompt(tmp_path, laps):
+    return _long_prompt(tmp_path, laps, finish={"km": 6, "pace": "MP", "blocks": 2, "easy": 1})
+
+
+@pytest.mark.parametrize("steps", [False, True])
+def test_split_finish_blocks_leave_out_the_easy_running(steps):
+    sp = split_finish(json.dumps(_split_laps(steps)), 6, 2, 1)
+    assert len(sp["easy"]) == 13 and [len(b) for b in sp["blocks"]] == [3, 3]
+    assert {l["averageHR"] for l in sp["finish"]} == {157, 159}
+    assert ("workout steps" if steps else "last 7 km") in sp["source"]
+
+
+def test_split_finish_blocks_give_up_on_a_short_run():
+    assert split_finish(json.dumps(_split_laps()[-9:]), 6, 2, 1) is None
+    assert split_finish(json.dumps(_split_laps()[-5:]), 6, 2, 1) is None
+
+
+@pytest.mark.parametrize("steps", [False, True])
+def test_split_mp_blocks_are_judged_as_a_long_run_not_reps(tmp_path, steps):
+    prompt = _split_prompt(tmp_path, _split_laps(steps))
+    assert "WORKOUT STEPS" not in prompt
+    assert "Easy part: 13.0 km @ 6:50/km" in prompt
+    assert "Finish (last 7 km: 2 × 3 km @ MP, 1 km easy between): 6.00 km" in prompt
+    assert "Finish against MP HR 155–160: avg 158 inside the band" in prompt
+    assert "Block 1: 3.00 km @ 6:05/km, HR 157" in prompt and "Block 2: 3.00 km @ 6:07/km, HR 159" in prompt
+    assert "easy part only, the planned finish excluded" in prompt
+    assert "Judge it in two parts" in prompt
 
 
 # ---------------- Strides add-ons ----------------

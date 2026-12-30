@@ -145,6 +145,19 @@ def test_long_finish_is_two_plain_steps_so_the_coach_splits_it():
     assert segment_workout(json.dumps(laps)) is None
 
 
+def test_split_finish_is_flat_steps_that_add_up_to_the_run():
+    from scripts.push_workouts import build_long_finish
+
+    w = build_long_finish(30, 12, (155, 160), 3, 1, "Test note")
+    assert w["workoutName"] == "Long 30km + 3×4km MP 155-160"
+    assert "3 × 4 km at MP" in w["description"] and w["description"].endswith("Test note")
+    steps = w["workoutSegments"][0]["workoutSteps"]
+    assert [s["endConditionValue"] for s in steps] == [16000, 4000, 1000, 4000, 1000, 4000]
+    assert [s["targetValueOne"] for s in steps] == [100, 155, None, 155, None, 155]
+    assert {s["type"] for s in steps} == {"ExecutableStepDTO"}
+    assert [s["stepOrder"] for s in steps] == [1, 2, 3, 4, 5, 6]
+
+
 def test_real_plan_long_runs_with_mp_finish_are_found():
     from test_coach import _plan_or_skip
 

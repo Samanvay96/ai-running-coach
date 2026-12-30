@@ -160,23 +160,35 @@ def build_workout(workout_type: str, note: str) -> dict:
     }
 
 
-def build_long_finish(km: float, finish_km: float, hr_band: tuple[int, int]) -> dict:
+def build_long_finish(km: float, finish_km: float, hr_band: tuple[int, int],
+                      blocks: int = 1, between_km: float = 0.0, plan_note: str = "") -> dict:
     """A long run with a closing MP segment: an easy step, then the MP step.
 
     Exactly two steps and no warm-up/cool-down labels, so the coach splits the
-    run at the step boundary instead of reading it as a rep workout.
+    run at the step boundary instead of reading it as a rep workout. A split
+    finish adds a plain easy step between blocks — flat, never a repeat group.
     """
     st = _Steps()
-    easy_km = km - finish_km
+    easy_km = km - finish_km - (blocks - 1) * between_km
+    block_km = finish_km / blocks
     steps = [
         st.step("interval", "distance", easy_km * 1000.0, hr=(100, 150),
                 desc="Easy, HR ≤150. Gel every 40 min from km 8"),
-        st.step("interval", "distance", finish_km * 1000.0, hr=hr_band,
+        st.step("interval", "distance", block_km * 1000.0, hr=hr_band,
                 desc="MP by HR — ease in over the first km"),
     ]
-    name = f"Long {km:g}km + {finish_km:g}km MP {hr_band[0]}-{hr_band[1]}"
+    for _ in range(blocks - 1):
+        steps.append(st.step("interval", "distance", between_km * 1000.0, desc="Easy — let HR drop"))
+        steps.append(st.step("interval", "distance", block_km * 1000.0, hr=hr_band, desc="MP by HR"))
+    size = f"{blocks}×{block_km:g}" if blocks > 1 else f"{finish_km:g}"
+    name = f"Long {km:g}km + {size}km MP {hr_band[0]}-{hr_band[1]}"
     note = (f"{easy_km:g} km easy (HR ≤150, gel every 40 min from km 8), then the last "
             f"{finish_km:g} km at MP by HR {hr_band[0]}–{hr_band[1]}.")
+    if blocks > 1:
+        note = (f"{easy_km:g} km easy (HR ≤150, gel every 40 min from km 8), then {blocks} × {block_km:g} km "
+                f"at MP by HR {hr_band[0]}–{hr_band[1]}, {between_km:g} km easy between.")
+    if plan_note:
+        note = f"{note} {plan_note}"[:1000]
     return {
         "workoutName": name, "description": note, "sportType": _RUNNING,
         "workoutSegments": [{"segmentOrder": 1, "sportType": _RUNNING, "workoutSteps": steps}],
@@ -247,7 +259,10 @@ def main() -> int:
     band = _mp_band(plan)
     for day, run in long_finish_sessions(plan, args.start, args.end):
         if band:
-            built.append((day, build_long_finish(run.distance_km, run.finish_km, band)))
+            built.append((day, build_long_finish(
+                run.distance_km, run.finish_km, band, run.finish_blocks, run.finish_easy_km,
+                run.description.split(f"{run.finish_label()} — ", 1)[1]
+                if f"{run.finish_label()} — " in run.description else "")))
         else:
             print(f"{day} long: SKIPPED (no HR band on the MP zone)")
     built.sort(key=lambda b: b[0])

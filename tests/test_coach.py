@@ -1112,6 +1112,63 @@ def test_segment_workout_trusts_garmin_warmup_and_cooldown_labels():
     assert [p["role"] for p in seg["phases"]] == ["warmup", "work", "cooldown"]
 
 
+def _interval_laps(pickups=3, reps=5, pickup_s=20, rep_s=180):
+    """The shape push_workouts builds: labelled warm-up, pickups, reps, cool-down."""
+    laps = [_lap(0, 1000, 390, 138, 149, 0, "WARMUP")]
+    for _ in range(pickups):
+        laps += [_lap(0, 70, pickup_s, 150, 157, 1), _lap(0, 120, 40, 152, 158, 2, "RECOVERY")]
+    for i in range(reps):
+        laps.append(_lap(0, 590, rep_s, 170, 178, 4))
+        if i < reps - 1:
+            laps.append(_lap(0, 300, 120, 160, 172, 5, "RECOVERY"))
+    return laps + [_lap(0, 1000, 450, 150, 170, 7, "COOLDOWN")]
+
+
+def test_warmup_pickups_are_not_counted_as_reps():
+    seg = segment_workout(json.dumps(_interval_laps()))
+    assert len(seg["reps"]) == 5
+    assert all(round(r["duration_s"]) == 180 for r in seg["reps"])
+    text = format_workout_structure(seg)
+    assert "Pickups: 3 short accelerations (20/20/20 s)" in text
+    assert text.count("Pickups:") == 1
+    assert "Work total: 5 rep(s), 15:00 of work" in text
+    assert "Rep 5:" in text and "Rep 6:" not in text
+    assert "Recovery 4:" in text and "Recovery 5:" not in text
+    # First vs last now compares two real reps, which are identical here.
+    assert "(+0 s/km), HR +0 bpm" in text
+
+
+def test_intervals_without_pickups_are_unchanged():
+    seg = segment_workout(json.dumps(_interval_laps(pickups=0)))
+    assert len(seg["reps"]) == 5
+    assert "Pickups" not in format_workout_structure(seg)
+
+
+def test_a_workout_of_only_short_efforts_keeps_them_as_reps():
+    laps = [_lap(0, 140, 60, 119, 125, 0, "WARMUP")]
+    for _ in range(5):
+        laps += [_lap(0, 75, 20, 130, 140, 1), _lap(0, 53, 40, 125, 137, 2, "RECOVERY")]
+    seg = segment_workout(json.dumps(laps))
+    assert len(seg["reps"]) == 5
+    assert not [p for p in seg["phases"] if p["role"].startswith("pickup")]
+
+
+def test_a_real_rep_cut_short_is_still_a_rep():
+    """Same step as the full reps, so stopping rep 1 after 30 s isn't a pickup."""
+    laps = _interval_laps(pickups=0)
+    laps[1] = _lap(0, 100, 30, 160, 165, 4)
+    seg = segment_workout(json.dumps(laps))
+    assert [round(r["duration_s"]) for r in seg["reps"]] == [30, 180, 180, 180, 180]
+
+
+def test_short_efforts_after_the_reps_are_not_warmup_pickups():
+    laps = _interval_laps(pickups=0, reps=3)
+    laps[-1:-1] = [_lap(0, 75, 20, 150, 160, 8), _lap(0, 50, 40, 140, 150, 9, "RECOVERY")] * 2
+    seg = segment_workout(json.dumps(laps))
+    assert len(seg["reps"]) == 5
+    assert not [p for p in seg["phases"] if p["role"] == "pickup"]
+
+
 def test_segment_workout_gives_up_when_work_cannot_be_told_from_warmup():
     laps = [_lap(1, 2000, 720, 135, 150, 0), _lap(2, 4000, 1200, 162, 168, 1)]
     assert segment_workout(json.dumps(laps)) is None

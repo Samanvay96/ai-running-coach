@@ -364,12 +364,40 @@ def _group_phase(laps: list[dict]) -> dict:
     }
 
 
+# Warm-up pickups are 20 s; anything longer than this could be a real rep.
+_PICKUP_MAX_S = 45
+
+
+def _mark_pickups(groups: list[dict]) -> None:
+    """Relabel warm-up pickups, and the jogs after them, so they aren't counted as reps.
+
+    Interval workouts open with "3 × 20 s relaxed pickups", which Garmin records as
+    ACTIVE steps just like the reps. A pickup step is one whose every effort is short
+    and which comes before the first longer rep. If every effort is short, they are
+    the session itself (strides), so nothing is relabelled.
+    """
+    def secs(g: dict) -> float:
+        return sum(l.get("duration") or 0 for l in g["laps"])
+
+    work = [i for i, g in enumerate(groups) if g["role"] == "work"]
+    long_steps = {groups[i]["step"] for i in work if secs(groups[i]) > _PICKUP_MAX_S}
+    first_rep = next((i for i in work if groups[i]["step"] in long_steps), None)
+    if first_rep is None:
+        return
+    pickups = [i for i in work if i < first_rep]
+    if not pickups:
+        return
+    for i in range(pickups[0], first_rep):
+        role = groups[i]["role"]
+        groups[i]["role"] = {"work": "pickup", "recovery": "pickup_recovery"}.get(role, role)
+
+
 def segment_workout(splits_data) -> dict | None:
     """Regroup a structured workout's laps into warm-up / reps / recoveries / cool-down.
 
     Returns {"phases": [...], "reps": [...]} with each phase carrying `role`
-    ("warmup" | "work" | "recovery" | "cooldown"), distance, duration, speed and
-    HR — or None for an ordinary run, or a workout whose work reps can't be
+    ("warmup" | "pickup" | "pickup_recovery" | "work" | "recovery" | "cooldown"),
+    distance, duration, speed and HR — or None for an ordinary run, or a workout whose work reps can't be
     told apart from its warm-up and cool-down.
     """
     laps = [
@@ -413,6 +441,7 @@ def segment_workout(splits_data) -> dict | None:
         active[0]["role"], active[-1]["role"] = "warmup", "cooldown"
     else:
         return None
+    _mark_pickups(groups)
 
     phases = []
     for g in groups:
@@ -442,8 +471,17 @@ def format_workout_structure(seg: dict, hr_band: tuple[int, int] | None = None) 
         "From the watch's own workout-step markers — these are the workout's steps "
         "(a rep can span two lap-splits), NOT per-km splits:"
     ]
+    pickups = [p for p in seg["phases"] if p["role"] == "pickup"]
     for p in seg["phases"]:
         role = p["role"]
+        if role in ("pickup", "pickup_recovery"):
+            if p is pickups[0]:
+                each = "/".join(f"{x['duration_s']:.0f}" for x in pickups)
+                lines.append(
+                    f"  Pickups: {len(pickups)} short accelerations ({each} s) with easy "
+                    f"jogs — part of the warm-up, NOT reps; don't count or judge them as reps"
+                )
+            continue
         if role in counts:
             counts[role] += 1
             label = f"Rep {counts[role]}" if role == "work" else f"Recovery {counts[role]}"
